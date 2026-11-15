@@ -147,7 +147,7 @@ auto transcode_field(const std::string& str,
   return target;
 }
 
-// POST /start body — schema_version 5 (TRANSPORT_PROFILE §1.1). outputs[] is
+// POST /start body — schema_version 6 (TRANSPORT_PROFILE §1.1). outputs[] is
 // required but MAY be empty (a link-test / record-only session).
 auto parse_start_body_json(const json& jbody) -> receiver_config
 {
@@ -163,13 +163,15 @@ auto parse_start_body_json(const json& jbody) -> receiver_config
     perr("invalid_schema", "schema_version", "required integer field");
   }
   const int declared_version = jbody.at("schema_version").get<int>();
-  // 4 is still ACCEPTED, transitionally: the encoder lives in a DIFFERENT
-  // repository (open-broadcast-encoder) that has not been updated yet, so
-  // refusing 4 here would break every running session. There is no difference
-  // between 4 and 5 other than the additions below; a v4 body cannot express
-  // `standby`, so its standby block is read with `enabled` forced false (see
-  // below). Remove this acceptance once the encoder sends 5.
-  if (declared_version != k_schema_version && declared_version != 4) {
+  // 5 and 4 are still ACCEPTED, transitionally: the encoder lives in a
+  // DIFFERENT repository (open-broadcast-encoder) that has not been updated
+  // yet, so refusing them here would break every running session. There is no
+  // difference between 4, 5 and 6 other than the additions each version made; a
+  // v4 body cannot express `standby`, so its standby block is read with
+  // `enabled` forced false (see below). Remove this acceptance once the encoder
+  // sends 6.
+  if (declared_version != k_schema_version && declared_version != 5
+      && declared_version != 4) {
     perr("invalid_schema",
          "schema_version",
          std::format("unsupported schema_version (expected {})",
@@ -177,7 +179,7 @@ auto parse_start_body_json(const json& jbody) -> receiver_config
   }
   // Whatever the body declared, the parsed config IS the shape this build
   // implements, so downstream validation (and /start idempotency) compares
-  // like with like: a v4 body and the equivalent v5 body are the same session.
+  // like with like: a v4 body and the equivalent v6 body are the same session.
   cfg.schema_version = k_schema_version;
 
   cfg.session_id = require_string(jbody, "session_id", "session_id");
@@ -289,7 +291,7 @@ auto parse_start_body_json(const json& jbody) -> receiver_config
     if (!parse_output_proto(type_str, out.type)) {
       perr("bad_enum",
            field + ".type",
-           "invalid type (expected rtmp|rtmps|srt|rist)");
+           "invalid type (expected rtmp|rtmps|srt|rist|hls)");
     }
     out.url = require_string(out_json, "url", field + ".url");
     out.key_or_streamid =
