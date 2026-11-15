@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Pat Carter
 
-// Unit tests for the POST /start body parser (schema_version 5: the optional
-// `standby` object and the source geometry; 4 is still accepted transitionally).
+// Unit tests for the POST /start body parser (schema_version 6: outputs[].type
+// gains "hls"; 5 and 4 are still accepted transitionally).
 // Framework-free; exit 0 = pass.
 
 #include <cstdio>
@@ -179,6 +179,45 @@ auto test_parse() -> void
                == std::format("unsupported schema_version (expected {})",
                               k_schema_version),
            "the rejection names the schema_version this build accepts");
+  }
+
+  // schema_version 6: outputs[].type gains "hls". The URL is the complete
+  // ingest base URL and is carried verbatim — the query holds the ingest's own
+  // auth parameters — and `key` stays optional.
+  {
+    receiver_config cfg;
+    std::string code;
+    std::string field;
+    std::string msg;
+    const std::string body =
+        "{\"schema_version\":6,\"session_id\":\"s1\","
+        "\"source\":{\"codec\":\"h265\"},\"outputs\":[{\"id\":\"yt-hls\","
+        "\"type\":\"hls\",\"url\":\"https://a.upload.youtube.com/"
+        "http_upload_hls?cid=abc&copy=0\"}]}";
+    expect(parse_start_body(body, cfg, code, field, msg),
+           "v6 body with an hls output parses");
+    expect(cfg.schema_version == k_schema_version,
+           "a parsed body IS this build's shape");
+    expect(cfg.outputs.size() == 1 && cfg.outputs[0].type == output_proto::hls,
+           "type hls parsed");
+    expect(cfg.outputs[0].url.find("copy=0") != std::string::npos,
+           "the ingest URL (query included) is carried verbatim");
+    expect(cfg.outputs[0].key_or_streamid.empty(),
+           "key is optional and unused for hls");
+    expect(validate_config(cfg).ok, "an h265 copy session to hls validates");
+  }
+
+  // schema_version 5 is still accepted (the encoder lives in another repo), and
+  // the parsed config is the shape this build implements.
+  {
+    receiver_config cfg;
+    std::string code;
+    std::string field;
+    std::string msg;
+    expect(parse_start_body(make_body(5), cfg, code, field, msg),
+           "v5 body still accepted");
+    expect(cfg.schema_version == k_schema_version,
+           "v5 is read as this build's shape");
   }
 
   // Malformed JSON => invalid_schema.

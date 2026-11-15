@@ -108,6 +108,46 @@ released — and the attempt keeps publishing video. `audio_dropped` in `/status
 
 ---
 
+## 3a. HLS template (per output)
+
+```
+appsrc name=osrc is-live=true do-timestamp=true format=time block=false max-bytes=4194304
+  ! tsparse set-timestamps=true alignment=7
+  ! tsdemux name=d
+  queue name=vq ! h264parse config-interval=-1 ! hsink.video
+  queue name=aq ! aacparse name=aparse ! capsfilter name=acaps caps=audio/mpeg,mpegversion=4,stream-format=raw
+  splitmuxsink name=hsink muxer=mpegtsmux location=<spool>/%05d.ts max-size-time=2000000000
+  funnel name=ddrop ! fakesink sync=false async=false
+```
+
+`splitmuxsink` **is** the destination: it cuts the transport stream on keyframes into 2 s MPEG-TS fragments
+(`max-size-time` is stated in nanoseconds because a `gst_parse` property string does not accept `2s`) and writes
+them into the output's spool directory. Its muxer is its own (`muxer=mpegtsmux`), so there is no `mux` element and
+no `osink` anywhere in an hls pipeline — an audio branch links into the segmenter's `audio_%u` request pad instead,
+and the pads are named (`hsink.video`) because `splitmuxsink` exposes them as request pads. The spool is
+`<temp_directory_path>/obr-hls/<output id>`, created on build and removed with the attempt.
+
+`source/fanout/hls_uploader` is the other half and runs on its own thread: every 100 ms it takes the oldest
+**complete** segment (`%05d.ts` is written in order, so the highest-numbered file is the one still open), `PUT`s it
+to `<url>` + `&`/`?` + `file=<name>` with a 5 s bound per request, deletes it on 2xx, and retries anything else on
+the 1 s → ×2 → 30 s ladder. The first 2xx is the publish signal that retires the connect window; no 2xx for the
+connect window (nothing published yet) or the stall window (publishing) ends the attempt so the worker rebuilds
+this output alone.
+
+The other three shapes differ only in how media reaches `hsink.video`:
+
+- **Copy, ts path** — the template above. The video parser follows the **declared source codec**: `h265parse` for
+  an H.265 ingest, which is how HEVC reaches a destination without a re-encode. Demux pad routing is the RTMP one
+  (`video/x-h26x` → `vq`, AAC → `aq`, everything else → `ddrop`).
+- **Copy, standby on (ES path)** — `appsrc caps=<chain.appsrc_caps> ! <parser> config-interval=-1 ! hsink.video`
+  plus the audio-ES tail into `hsink.audio_%u`; the same remux as the srt/rist ES branch, muxer swapped.
+- **Transcode** — the existing decode → pinned NV12 → `venc` chain, then `<parser> config-interval=-1 !
+  hsink.video`, with the audio branch from the ts_ring (or the audio es_ring under standby) as on the RTMP path.
+  `av1` is refused as a target at `/start`: HLS ingest carries H.264 and HEVC only. A `transcode.gop` that does not
+  divide the 2 s segment is **warned** at `/start` and not refused — the segment simply runs to the next keyframe.
+
+---
+
 ## 4. Recording consumer
 
 Not a pipeline: a dedicated thread copies its ring cursor through a 1 MiB buffer into

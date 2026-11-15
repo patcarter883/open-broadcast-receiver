@@ -567,3 +567,43 @@ wrong-password control and requires zero bytes and an `Authentication failed`, s
 work exists to fix). Restamping sequence numbers in the relay: hides venue loss from the far end and makes the
 receiver's own loss accounting meaningless. A separate `rist2rist`-based sidecar container: an extra image, an
 extra process to supervise, and no shared config contract.
+
+---
+
+## 25. HLS outputs: the only HEVC path to a platform, segmented over HTTPS PUT
+
+**Choice.** `outputs[].type = "hls"` (schema_version 6, `output_proto::hls` = 4) is a distinct destination type,
+not a new codec. The output's pipeline ends in `splitmuxsink muxer=mpegtsmux` writing 2 s `%05d.ts` fragments into
+a per-output spool directory, and `fanout/hls_uploader` drains that directory with one HTTPS `PUT` per segment to
+`url + &file=<segment>`. Copy mode carries **both** H.264 and H.265; transcode targets h264/h265 only.
+
+**Rationale.** YouTube's RTMP/RTMPS ingest accepts H.264 only, and its only live HEVC path is HLS ingest —
+segmented MPEG-TS pushed by HTTP PUT to `a.upload.youtube.com/http_upload_hls?…&file=<name>` (Google's
+ingestion-protocol comparison; the ingest-limits reference records it). So "H.265 to YouTube" is this destination,
+and the copy tier is the point: an ingest that already carries HEVC reaches the destination **without a re-encode**,
+which is the whole cost argument for the tier. The type is appended (4) because the enum's integer order is the
+wire contract, and `schema_version` moves to 6 so a v5 receiver refuses the body rather than failing the output at
+build time. Segmentation is `splitmuxsink` rather than a second mux plus `splitfilesrc` shaping: it is one element
+that cuts on keyframes, names the fragments and owns the muxer, and its muxer's audio pad is reachable as the
+segmenter's own `audio_%u` request pad — so the existing AAC branch attaches unchanged.
+
+**Costs, accepted.** Latency: a segment is only publishable once the segmenter has started the next one, so the
+destination is at least one segment (2 s) plus the upload behind live — worse than RTMP, and invisible to the
+encoder, which still sees a `/start` it has always sent. The spool is **ephemeral**:
+`<temp_directory_path>/obr-hls/<output id>`, emptied when an attempt is built and removed with it, so a segment is
+never published as current media after a reconnect. The uploader is the publish truth for this type (no sink pad
+exists): `bytes_published`/`frames_published` count accepted segments, and the first 2xx is what retires the
+connect window.
+
+**Verified on this box.** The ts-copy template run against real H.264-in-TS and H.265-in-TS sources writes
+2 s MPEG-TS fragments carrying video + AAC, H.265 included and with no re-encode; `hls_uploader_test` drives the
+publisher against a real `httplib::Server` and asserts ordered PUTs, the `file=` form, delete-on-2xx and
+retry-on-5xx. **Not verified:** a real YouTube ingest end-to-end (it needs a live broadcast and its ingest URL —
+a separate proof, recorded in the proof registry).
+
+**Rejected.** Re-encoding to H.264 for YouTube (loses the H.265 path entirely and costs a GPU encode per
+destination). A second mux plus `filesink` and a file-watching cutter: more elements, the same result, and no
+keyframe alignment guarantee. Treating a 4xx from the ingest as terminal: the receiver's only terminal class stays
+`rtmp_codec_unsupported`; an ingest URL is fixed by re-posting `/start`, and the watchdogs end a hopeless attempt
+in the meantime. Putting the config's userinfo into the URL: the ingest's own auth lives in the query and is
+carried verbatim, so credentials in the userinfo are refused at `/start`.

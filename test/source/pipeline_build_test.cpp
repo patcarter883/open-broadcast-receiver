@@ -14,6 +14,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <string>
 #include <string_view>
 
@@ -173,15 +174,18 @@ auto main() -> int
   // -------------------------------------------------------------------------
   {
     const es_input_spec off {};
+    // The hls spool directory is per output and passed in, so it is part of the
+    // comparison here as well as part of the template.
+    const std::string hls_dir = "/tmp/obr-hls-test/yt";
     for (const output_proto proto :
          {output_proto::rtmp, output_proto::rtmps, output_proto::srt,
-          output_proto::rist}) {
+          output_proto::rist, output_proto::hls}) {
       for (const transcode_config& cfg : {transcode_config {}, h264, h265}) {
         const char* enc = cfg.target == transcode_target::h265 ? "vah265enc"
             : cfg.target == transcode_target::h264                 ? "vah264enc"
                                                                   : nullptr;
-        expect(output_template(proto, cfg, enc, off)
-                   == output_template(proto, cfg, enc),
+        expect(output_template(proto, cfg, enc, off, hls_dir)
+                   == output_template(proto, cfg, enc, {}, hls_dir),
                "the disabled path is exactly the pre-standby template");
       }
     }
@@ -267,6 +271,131 @@ auto main() -> int
     expect(output_template(output_proto::srt, h265, "vah265enc", es)
                == output_template(output_proto::srt, h265, "vah265enc"),
            "es transcode srt is unchanged (video-only)");
+  }
+
+  // -------------------------------------------------------------------------
+  // HLS: segmented MPEG-TS pushed to an ingest URL. Every shape ends in the
+  // same splitmuxsink segmenter, and the parser in front of it is chosen by
+  // the DECLARED source codec — an H.265 copy output reaching a destination
+  // without a re-encode is the reason this type exists.
+  // -------------------------------------------------------------------------
+  {
+    const std::string spool = "/tmp/obr-hls-test/yt";
+    const std::string segmenter =
+        "splitmuxsink name=hsink muxer=mpegtsmux location=" + spool
+        + "/%05d.ts max-size-time=2000000000";
+
+    // ts copy, H.264: the rtmp copy shape with the segmenter as its carrier.
+    const std::string ts_h264 = output_template(
+        output_proto::hls, transcode_config {}, nullptr, {}, spool);
+    std::printf("hls ts copy h264: %s\n", ts_h264.c_str());
+    expect(has(ts_h264, "! tsparse set-timestamps=true alignment=7 ! tsdemux "
+                        "name=d queue name=vq"),
+           "hls ts copy demuxes the arriving TS");
+    expect(has(ts_h264, "queue name=vq ! h264parse config-interval=-1 "
+                        "! hsink.video"),
+           "hls ts copy parses H.264 into the segmenter's video pad");
+    expect(has(ts_h264, "queue name=aq ! aacparse name=aparse"),
+           "hls ts copy keeps the named AAC branch");
+    expect(has(ts_h264, segmenter), "hls ts copy ends in the 2 s segmenter");
+    expect(ts_h264.ends_with("funnel name=ddrop ! fakesink sync=false "
+                             "async=false"),
+           "hls ts copy sinks unconsumed demux pads into the drop funnel");
+    // The destination is the spool directory: no sink element to configure and
+    // no separate muxer element for an audio branch to link into.
+    expect(!has(ts_h264, "osink"), "an hls output has no destination sink");
+    expect(!has(ts_h264, "name=mux "), "an hls output has no separate muxer");
+    expect(parses(ts_h264), "hls ts copy template parses");
+
+    // ts copy, H.265: the same chain with h265parse — the copy path carries
+    // HEVC into MPEG-TS untouched.
+    const es_input_spec src_h265 {false, codec::h265, false};
+    const std::string ts_h265 = output_template(
+        output_proto::hls, transcode_config {}, nullptr, src_h265, spool);
+    std::printf("hls ts copy h265: %s\n", ts_h265.c_str());
+    expect(has(ts_h265, "queue name=vq ! h265parse config-interval=-1 "
+                        "! hsink.video"),
+           "hls ts copy parses H.265 into the segmenter");
+    expect(!has(ts_h265, "h264parse"), "hls h265 copy never uses h264parse");
+    expect(has(ts_h265, segmenter), "hls h265 copy ends in the segmenter");
+    expect(parses(ts_h265), "hls ts copy h265 template parses");
+
+    // ES copy (standby on): the stage already demuxed, so the output remuxes
+    // access units and runs no demuxer of its own.
+    es_input_spec es_h264;
+    es_h264.enabled = true;
+    es_h264.video_codec = codec::h264;
+    es_h264.audio = true;
+    const std::string es_copy = output_template(
+        output_proto::hls, transcode_config {}, nullptr, es_h264, spool);
+    std::printf("hls es copy: %s\n", es_copy.c_str());
+    expect(!has(es_copy, "tsparse") && !has(es_copy, "tsdemux"),
+           "hls es copy has no demuxer of its own");
+    expect(has(es_copy, "caps=video/x-h264 ! h264parse config-interval=-1 "
+                        "! hsink.video"),
+           "hls es copy parses the AUs into the segmenter");
+    expect(has(es_copy, "appsrc name=asrc")
+               && has(es_copy, "aacparse name=aparse"),
+           "hls es copy takes audio AUs from the audio es_ring");
+    expect(has(es_copy, segmenter), "hls es copy ends in the segmenter");
+    expect(es_copy != ts_h264,
+           "hls es copy remuxes AUs instead of the ts copy's demux");
+    expect(parses(es_copy), "hls es copy template parses");
+
+    // Transcode, H.264 and H.265: the existing decode -> convert -> encode
+    // chain, then the target's parser and the segmenter.
+    const std::string tr_h264 = output_template(
+        output_proto::hls, h264, "vah264enc", {}, spool);
+    std::printf("hls transcode h264: %s\n", tr_h264.c_str());
+    expect(has(tr_h264, "video/x-raw,format=NV12 ! vah264enc name=venc"),
+           "hls transcode h264 pins the encoder input to NV12");
+    expect(has(tr_h264, "vah264enc name=venc ! h264parse config-interval=-1 "
+                        "! hsink.video"),
+           "hls transcode h264 re-parses into the segmenter");
+    expect(has(tr_h264, "tsdemux name=ad") && has(tr_h264, "avdec_aac")
+               && has(tr_h264, "avenc_aac"),
+           "hls transcode re-encodes the ts_ring audio into the segmenter");
+    expect(has(tr_h264, segmenter), "hls transcode h264 ends in the segmenter");
+    expect(parses(tr_h264), "hls transcode h264 template parses");
+
+    const std::string tr_h265 = output_template(
+        output_proto::hls, h265, "vah265enc", {}, spool);
+    std::printf("hls transcode h265: %s\n", tr_h265.c_str());
+    expect(has(tr_h265, "vah265enc name=venc ! h265parse config-interval=-1 "
+                        "! hsink.video"),
+           "hls transcode h265 stays HEVC");
+    expect(!has(tr_h265, "h264parse"), "hls transcode h265 never uses h264parse");
+    expect(has(tr_h265, segmenter), "hls transcode h265 ends in the segmenter");
+    expect(parses(tr_h265), "hls transcode h265 template parses");
+
+    // ES transcode: video from the frame ring, audio AUs from the es_ring.
+    const std::string es_tr = output_template(
+        output_proto::hls, h264, "vah264enc", es_h264, spool);
+    expect(!has(es_tr, "tsdemux") && has(es_tr, "appsrc name=asrc")
+               && has(es_tr, "avdec_aac"),
+           "hls es transcode runs no per-output demuxer");
+    expect(parses(es_tr), "hls es transcode template parses");
+
+    // The spool is per output and cannot be addressed outside obr-hls: the id
+    // is operator text, not a path.
+    const std::string yt_spool = hls_spool_dir("yt");
+    expect(yt_spool.find("obr-hls") != std::string::npos
+               && yt_spool.ends_with("obr-hls/yt"),
+           "the spool is <temp>/obr-hls/<output id>");
+    const std::string escaping = hls_spool_dir("../../etc/passwd");
+    expect(std::filesystem::path(escaping).parent_path().filename()
+               == "obr-hls",
+           "an id cannot escape the spool root");
+    expect(hls_spool_dir("..").ends_with("obr-hls/_"),
+           "an id made only of dots cannot address the spool root");
+
+    // A segmenter with nowhere to write is no template at all: build_pipeline
+    // reports it as a failed attempt rather than handing gst_parse_launch a
+    // graph that writes to an unconfigured path.
+    expect(output_template(output_proto::hls, transcode_config {}, nullptr,
+                           {}, "")
+               .empty(),
+           "an hls template without a spool directory is empty");
   }
 
   // Decoder stage templates.
