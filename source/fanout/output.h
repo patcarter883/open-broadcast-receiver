@@ -383,6 +383,10 @@ private:
   std::atomic_bool m_stopping {false};
 
   GstElement* m_pipeline = nullptr;
+  // hls only: the per-attempt segment spool (created in build_pipeline, removed
+  // with the attempt) and the uploader that drains it, which lives exactly as
+  // long as one run_once pass.
+  std::string m_hls_spool;
   GstElement* m_appsrc = nullptr;        // video appsrc ("osrc")
   GstElement* m_audio_appsrc = nullptr;  // transcode audio appsrc ("asrc")
   GstBus* m_bus = nullptr;
@@ -498,10 +502,22 @@ private:
 // created unconfigured (name=osink) and its connect properties are set by the
 // caller, so the string is loggable by definition. Exposed so the full-lane
 // test can assert and parse-launch the exact strings used.
+//
+// `hls_dir` is the per-output spool directory the hls templates write their
+// segments into (hls_spool_dir below); it is ignored by every other proto and
+// an empty one yields an empty template, because a segmenter with nowhere to
+// write cannot be built.
 auto output_template(output_proto proto,
                      const transcode_config& transcode,
                      const char* encoder,
-                     const es_input_spec& es = {}) -> std::string;
+                     const es_input_spec& es = {},
+                     const std::string& hls_dir = {}) -> std::string;
+
+// The spool directory of an hls output:
+// <temp_directory_path>/obr-hls/<output id>. Ephemeral by design — it holds the
+// segments between the moment splitmuxsink closes one and the moment the
+// uploader's PUT to the ingest is accepted, and it is removed with the attempt.
+auto hls_spool_dir(std::string_view output_id) -> std::string;
 
 // The elements that make up an RTMP output's audio branch. A bus error whose
 // source is one of these is retired with the branch rather than the attempt.

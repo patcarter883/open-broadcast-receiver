@@ -23,6 +23,23 @@ option(OBR_TESTS_ONLY "Build only pure-logic libs + unit tests" OFF)
 
 find_package(Threads REQUIRED)
 
+# httplib is compiled into more than one library (control, fanout) and those are
+# linked into one receiver, so its TLS support is a single build-wide setting
+# rather than a per-target flag: an `hls` output PUTs to an https ingest URL,
+# and building one half of the tree with OpenSSL and the other without would be
+# the same classes defined two ways inside one binary.
+#
+# OpenSSL is optional: without it every plain-http path still builds and an
+# https destination fails at the upload with "'https' scheme is not supported".
+find_package(OpenSSL)
+add_library(httplib_tls INTERFACE)
+target_include_directories(httplib_tls INTERFACE
+  ${CMAKE_CURRENT_LIST_DIR}/external)
+if(OpenSSL_FOUND)
+  target_compile_definitions(httplib_tls INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
+  target_link_libraries(httplib_tls INTERFACE OpenSSL::SSL OpenSSL::Crypto)
+endif()
+
 if(OBR_TESTS_ONLY)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/lib)
 

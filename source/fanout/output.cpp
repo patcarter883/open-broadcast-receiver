@@ -4,12 +4,15 @@
 #include "fanout/output.h"
 
 #include "fanout/appsrc_cap.h"
+#include "fanout/hls_uploader.h"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstring>
+#include <filesystem>
 #include <format>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -448,10 +451,71 @@ constexpr auto es_chain_for(codec c) -> es_video_chain
   }
 }
 
+// The element an output's audio branch requests its audio pad from. `mux` is
+// the explicit muxer of the FLV and TS templates; an hls output has none,
+// because its muxer is the segmenter's own (splitmuxsink muxer=mpegtsmux), so
+// the segmenter is what an audio branch links into.
+auto muxer_element(GstElement* pipeline) -> GstElement*
+{
+  if (pipeline == nullptr) {
+    return nullptr;
+  }
+  GstElement* mux = gst_bin_get_by_name(GST_BIN(pipeline), "mux");
+  if (mux == nullptr) {
+    mux = gst_bin_get_by_name(GST_BIN(pipeline), "hsink");
+  }
+  return mux;
+}
+
+// An hls segment is 2 s of media, in nanoseconds: a clock-time property is not
+// written as "2s" in a gst_parse string, so the value is stated in the unit the
+// parser accepts. splitmuxsink cuts on keyframes, so this is the segment's
+// upper bound rather than its exact length.
+constexpr std::uint64_t k_hls_segment_ns = 2'000'000'000ULL;
+
+// The tail every hls template ends in. splitmuxsink is the destination: it cuts
+// the transport stream into `<dir>/%05d.ts` fragments and its own muxer
+// (mpegtsmux) is what the video chain and the audio branch link into. There is
+// no `mux` element and no `osink` in an hls pipeline — the spool directory is
+// the destination and the uploader is what drains it.
+auto hls_segmenter(const std::string& dir) -> std::string
+{
+  return std::format(
+      "splitmuxsink name=hsink muxer=mpegtsmux location={}/%05d.ts "
+      "max-size-time={} "
+      "funnel name=ddrop ! fakesink sync=false async=false",
+      dir, k_hls_segment_ns);
+}
+
+auto hls_spool_dir(std::string_view output_id) -> std::string
+{
+  std::error_code ec;
+  const std::filesystem::path root = std::filesystem::temp_directory_path(ec);
+  if (ec) {
+    return {};
+  }
+  // The id is operator-supplied text, not a path: every character a filename
+  // need not carry becomes '_', and a name made only of dots cannot address the
+  // spool root or its parent.
+  std::string name;
+  name.reserve(output_id.size());
+  for (const char chr : output_id) {
+    const bool safe = (chr >= 'a' && chr <= 'z') || (chr >= 'A' && chr <= 'Z')
+        || (chr >= '0' && chr <= '9') || chr == '-' || chr == '_'
+        || chr == '.';
+    name.push_back(safe ? chr : '_');
+  }
+  if (name.empty() || name == "." || name == "..") {
+    name = "_";
+  }
+  return (root / "obr-hls" / name).string();
+}
+
 auto output_template(output_proto proto,
                      const transcode_config& transcode,
                      const char* encoder,
-                     const es_input_spec& es) -> std::string
+                     const es_input_spec& es,
+                     const std::string& hls_dir) -> std::string
 {
   // block=false on purpose: with block=true a sink that stops draining parks
   // the feed thread INSIDE push_buffer forever, so the stall/audio checks below
@@ -467,6 +531,13 @@ auto output_template(output_proto proto,
   constexpr std::string_view k_audio_appsrc =
       "appsrc name=asrc is-live=true do-timestamp=true format=time "
       "block=false max-bytes=4194304 caps=video/mpegts,systemstream=true ";
+
+  // An hls template is a segmenter pointed at a directory. With no directory
+  // there is nothing to build, and no graph is better than one that writes to a
+  // path the caller never configured (build_pipeline reports it).
+  if (proto == output_proto::hls && hls_dir.empty()) {
+    return {};
+  }
 
   if (transcode.target == transcode_target::none && es.enabled) {
     // Standby enabled. The stage has already parsed the ingest once and
@@ -518,6 +589,23 @@ auto output_template(output_proto proto,
             k_es_video_appsrc, chain.appsrc_caps, chain.parser, vci,
             chain.mux_caps, audio, chain.flv_mux);
       }
+      case output_proto::hls: {
+        // The same remux as the srt/rist ES branch — the ring holds access
+        // units, not a transport stream — with the segmenter as the carrier.
+        // The audio branch stops at `acaps` because the audio es_ring existing
+        // IS the evidence audio exists, so the segmenter's audio pad is
+        // requested at build time (attach_es_audio_branch).
+        const std::string audio = es.audio
+            ? std::format("{}! {}", k_es_audio_appsrc, k_es_audio_tail)
+            : std::string {};
+        return std::format("{}caps={} ! {}{} ! hsink.video {}{}",
+                           k_es_video_appsrc,
+                           chain.appsrc_caps,
+                           chain.parser,
+                           vci,
+                           audio,
+                           hls_segmenter(hls_dir));
+      }
     }
     return {};
   }
@@ -553,6 +641,21 @@ auto output_template(output_proto proto,
             + "flvmux name=mux streamable=true latency=1000000000 "
               "! rtmp2sink name=osink async-connect=true "
               "funnel name=ddrop ! fakesink sync=false async=false";
+      case output_proto::hls:
+        // Copy: the parser is chosen by the DECLARED ingest codec and the
+        // elementary stream goes into mpegtsmux untouched — an H.265 ingest
+        // reaching an HLS destination without a re-encode is the point of this
+        // type. The shape mirrors the rtmp copy branch: the demuxer is
+        // unchained so demux_pad_added routes each pad to its branch, and the
+        // audio branch is attached only when the TS exposes an audio pad.
+        return std::format(
+            "{}! tsparse set-timestamps=true alignment=7 ! tsdemux name=d "
+            "queue name=vq ! {} config-interval=-1 ! hsink.video "
+            "{}{}",
+            k_appsrc,
+            es_chain_for(es.video_codec).parser,
+            rtmp_audio_branch(false),
+            hls_segmenter(hls_dir));
     }
     return {};
   }
@@ -702,6 +805,31 @@ auto output_template(output_proto proto,
           parse,
           custom);
     }
+    case output_proto::hls: {
+      // Video: the same decode -> convert -> encode chain as every other
+      // carrier, then the target's parser (config-interval repeats the
+      // sequence header, so a segment that begins mid-GOP still decodes) and
+      // the segmenter. h264/h265 only: av1 -> hls is refused at /start.
+      //
+      // Audio is optional and video is not, exactly as on the rtmp path: it is
+      // attached when the source TS exposes an audio pad (or offered from the
+      // audio es_ring under standby) and an error inside it degrades the output
+      // to video-only rather than retiring the attempt.
+      const std::string audio = es.enabled
+          ? (es.audio
+                 ? std::format("{}! {}", k_es_audio_appsrc,
+                               rtmp_audio_branch(true))
+                 : std::string {})
+          : std::string {k_audio_appsrc}
+              + "! tsparse set-timestamps=true alignment=7 "
+                "! tsdemux name=ad "
+              + rtmp_audio_branch(true);
+      return std::format(
+          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 "
+          "! hsink.video {}{}",
+          k_appsrc, scale, k_raw_nv12, enc, parse, audio,
+          hls_segmenter(hls_dir));
+    }
   }
   return {};
 }
@@ -730,11 +858,31 @@ auto output::build_pipeline(std::string& err) -> bool
     chosen_encoder = *enc;
   }
 
+  const bool is_hls = m_cfg.type == output_proto::hls;
+  if (is_hls) {
+    // A spool per attempt, emptied first: a segment left behind by an earlier
+    // attempt (or an earlier session with the same output id) must never be
+    // published as if it were current media, and splitmuxsink numbers from
+    // 00000 every time.
+    m_hls_spool = hls_spool_dir(m_cfg.id);
+    std::error_code ec;
+    if (!m_hls_spool.empty()) {
+      std::filesystem::remove_all(m_hls_spool, ec);
+      std::filesystem::create_directories(m_hls_spool, ec);
+    }
+    if (m_hls_spool.empty() || ec) {
+      err = "hls output has no usable spool directory";
+      m_hls_spool.clear();
+      return false;
+    }
+  }
+
   const std::string tmpl = output_template(
       m_cfg.type,
       m_cfg.transcode,
       is_transcode ? chosen_encoder.c_str() : nullptr,
-      m_es.spec());
+      m_es.spec(),
+      m_hls_spool);
 
   GError* gerr = nullptr;
   GstElement* parsed = gst_parse_launch(tmpl.c_str(), &gerr);
@@ -754,12 +902,17 @@ auto output::build_pipeline(std::string& err) -> bool
   }
 
   m_appsrc = gst_bin_get_by_name(GST_BIN(m_pipeline), "osrc");
-  GstElement* sink = gst_bin_get_by_name(GST_BIN(m_pipeline), "osink");
-  if (m_appsrc == nullptr || sink == nullptr) {
+  // An hls output has no destination sink element: its destination is the spool
+  // directory the segmenter writes into, and what confirms the publish is the
+  // uploader's first accepted PUT rather than a buffer reaching a sink pad.
+  GstElement* sink =
+      is_hls ? nullptr : gst_bin_get_by_name(GST_BIN(m_pipeline), "osink");
+  if (m_appsrc == nullptr || (!is_hls && sink == nullptr)) {
     if (sink != nullptr) {
       gst_object_unref(sink);
     }
-    err = "pipeline is missing osrc/osink";
+    err = is_hls ? "pipeline is missing osrc"
+                 : "pipeline is missing osrc/osink";
     destroy_pipeline();
     return false;
   }
@@ -988,20 +1141,54 @@ auto output::build_pipeline(std::string& err) -> bool
       }
       break;
     }
+    case output_proto::hls: {
+      // No connect target: the ingest is reached by the uploader, over the URL
+      // /start carried. Like rtmps, the hostname is kept for the TLS session
+      // (SNI and certificate validation against the ingest's own name is the
+      // rebinding defence) — the pinned address is not used here.
+      //
+      // Audio-degrade observation, as on the rtmp path: "d" is the copy path's
+      // demux, "ad" the transcode path's audio-only demux.
+      for (const char* demux_name : {"d", "ad"}) {
+        GstElement* demux = gst_bin_get_by_name(GST_BIN(m_pipeline), demux_name);
+        if (demux != nullptr) {
+          g_signal_connect(demux, "pad-added",
+                           G_CALLBACK(&output::demux_pad_added), this);
+          gst_object_unref(demux);
+        }
+      }
+      // Buffers arriving at the segmenter's video pad are what the feed put on
+      // the wire: the encoder's output on the transcode path, the parser's on
+      // the copy path.
+      if (GstElement* hsink = gst_bin_get_by_name(GST_BIN(m_pipeline), "hsink");
+          hsink != nullptr) {
+        if (GstPad* pad = gst_element_get_static_pad(hsink, "video");
+            pad != nullptr) {
+          gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER,
+                            &count_buffer_probe, &m_encoder_in, nullptr);
+          gst_object_unref(pad);
+        }
+        gst_object_unref(hsink);
+      }
+      break;
+    }
   }
   // The publish signal: a buffer arriving at the destination sink's sink pad is
   // one the sink has taken from the muxer, so the second arrival means the first
   // one's handshake and publish exchange returned and the server is accepting
   // media. Installed for every proto because the verdict only drives the
   // watchdog and the bitrate ramp.
-  if (GstPad* pad = gst_element_get_static_pad(sink, "sink"); pad != nullptr) {
-    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, &count_buffer_probe,
-                      &m_sink_in, nullptr);
-    gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, &count_published_probe,
-                      &m_publish_probe, nullptr);
-    gst_object_unref(pad);
+  if (sink != nullptr) {
+    if (GstPad* pad = gst_element_get_static_pad(sink, "sink");
+        pad != nullptr) {
+      gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, &count_buffer_probe,
+                        &m_sink_in, nullptr);
+      gst_pad_add_probe(pad, GST_PAD_PROBE_TYPE_BUFFER, &count_published_probe,
+                        &m_publish_probe, nullptr);
+      gst_object_unref(pad);
+    }
+    gst_object_unref(sink);
   }
-  gst_object_unref(sink);
 
   m_bus = gst_element_get_bus(m_pipeline);
   return true;
@@ -1099,17 +1286,24 @@ auto output::demux_pad_added(GstElement* demux,
   }
 
   if (video && copy_path) {
-    if (media == "video/x-h264" && out->link_pad_to(pad, "vq", "sink")) {
-      // The copy path carries the video ES itself, so this pad has to reach
-      // h264parse whichever position the demuxer exposed it in.
+    // The parser in front of the muxer is chosen by the DECLARED ingest codec:
+    // an hls copy output carries H.264 or H.265, both remuxed into MPEG-TS
+    // without a re-encode. FLV (rtmp/rtmps) carries H.264 only.
+    const es_video_chain chain = es_chain_for(out->m_es.spec().video_codec);
+    const bool takes_video = out->m_cfg.type == output_proto::hls
+        || chain.parser == std::string_view {"h264parse"};
+    // The copy path carries the video ES itself, so this pad has to reach its
+    // parser whichever position the demuxer exposed it in.
+    if (takes_video && media == chain.appsrc_caps
+        && out->link_pad_to(pad, "vq", "sink")) {
       return;
     }
-    // FLV carries H.264 only, so any other video ES cannot reach the muxer.
-    // Say which one: a copy output fed AV1 or HEVC otherwise publishes nothing
-    // and reports no reason.
-    out->log(std::format("video ES {} cannot enter the H.264 branch; output "
-                         "runs without video\n",
-                         media));
+    // A video ES this branch cannot carry (FLV refuses everything but H.264;
+    // av1 -> hls is refused at /start). Say which one: otherwise the output
+    // publishes nothing and reports no reason.
+    out->log(std::format("video ES {} cannot enter the {} branch; output runs "
+                         "without video\n",
+                         media, chain.parser));
   }
 
   // Video on the transcode path's audio demux (its video comes from the frame
@@ -1133,6 +1327,14 @@ auto output::destroy_pipeline() -> void
   }
   if (pipeline != nullptr) {
     gst_element_set_state(pipeline, GST_STATE_NULL);
+  }
+  if (!m_hls_spool.empty()) {
+    // The spool is ephemeral: its segments exist between the moment the
+    // segmenter closes one and the moment the ingest accepts it, and an attempt
+    // that ends leaves nothing behind for the next one to publish.
+    std::error_code ec;
+    std::filesystem::remove_all(m_hls_spool, ec);
+    m_hls_spool.clear();
   }
   {
     std::lock_guard<std::mutex> guard(m_audio_mutex);
@@ -1215,8 +1417,11 @@ auto output::start() -> bool
 {
   const bool is_transcode =
       m_cfg.transcode.target != transcode_target::none;
+  // Every carrier whose muxer takes an audio stream. An hls output's muxer is
+  // the segmenter's, and it takes AAC exactly as flvmux does, so a transcode
+  // hls output reads the ts_ring for its audio branch too.
   const bool takes_audio_output = m_cfg.type == output_proto::rtmp
-      || m_cfg.type == output_proto::rtmps;
+      || m_cfg.type == output_proto::rtmps || m_cfg.type == output_proto::hls;
   // Standby enabled: the output reads compressed access units, so it registers
   // an es_ring cursor per stream it needs instead of a ts_ring cursor. There is
   // no TS to read at all on that path.
@@ -1420,7 +1625,8 @@ auto output::run_once() -> bool
   m_run_started = std::chrono::steady_clock::now();
   m_audio_linked.store(false, std::memory_order_relaxed);
   if (m_es.enabled() && m_es.audio != nullptr
-      && (m_cfg.type == output_proto::rtmp || m_cfg.type == output_proto::rtmps)) {
+      && (m_cfg.type == output_proto::rtmp || m_cfg.type == output_proto::rtmps
+          || m_cfg.type == output_proto::hls)) {
     // ES mode: there is no demux pad-added to wait for, so the muxer's audio
     // pad is linked here, once per attempt, before the first AU is pushed.
     attach_es_audio_branch();
@@ -1430,6 +1636,22 @@ auto output::run_once() -> bool
   m_first_output_logged.store(false);
   m_feed = feed_stats {};
   m_feed.since = m_run_started;
+
+  // An hls output's sink is the spool directory, so the publisher is a thread
+  // of its own, alive for exactly this attempt: it is destroyed on every return
+  // below (before the worker recycles the pipeline and the spool).
+  std::unique_ptr<hls_uploader> uploader;
+  if (m_cfg.type == output_proto::hls) {
+    uploader = std::make_unique<hls_uploader>(
+        m_cfg.url,
+        m_hls_spool,
+        &m_bytes_published,
+        &m_frames_published,
+        [this]() -> void { confirm_publish(); },
+        [this](const std::string& msg) -> void { log(msg + "\n"); },
+        hls_uploader::timing {});
+    uploader->start();
+  }
 
   std::vector<uint8_t> buf(k_read_chunk);
   bool announced_running = false;
@@ -1536,6 +1758,16 @@ auto output::run_once() -> bool
       confirm_publish();
     }
 
+    // 2b) the uploader's watchdogs: an ingest that has accepted nothing within
+    // the connect window, or has stopped accepting segments within the stall
+    // window, ends the attempt so the worker rebuilds this output alone — the
+    // verdict a network sink reaches through its transit buffer.
+    if (uploader != nullptr && uploader->failed()) {
+      set_last_error(uploader->last_error());
+      log(std::format("hls uploader: {}\n", uploader->last_error()));
+      return true;
+    }
+
     // 3) feed: ring → appsrc, gated on the appsrc's own level. While the sink
     // is draining, the gate never closes and the feed runs at ingest rate; once
     // the queue is pinned at its cap it holds this cursor instead of pushing,
@@ -1592,7 +1824,7 @@ auto output::attach_audio_branch(GstPad* demux_pad) -> void
 
   GstElement* aq = gst_bin_get_by_name(GST_BIN(m_pipeline), "aq");
   GstElement* acaps = gst_bin_get_by_name(GST_BIN(m_pipeline), "acaps");
-  GstElement* mux = gst_bin_get_by_name(GST_BIN(m_pipeline), "mux");
+  GstElement* mux = muxer_element(m_pipeline);
   if (aq == nullptr || acaps == nullptr || mux == nullptr) {
     if (aq != nullptr) { gst_object_unref(aq); }
     if (acaps != nullptr) { gst_object_unref(acaps); }
@@ -1684,9 +1916,7 @@ auto output::attach_es_audio_branch() -> void
   GstElement* acaps =
       m_pipeline != nullptr ? gst_bin_get_by_name(GST_BIN(m_pipeline), "acaps")
                             : nullptr;
-  GstElement* mux =
-      m_pipeline != nullptr ? gst_bin_get_by_name(GST_BIN(m_pipeline), "mux")
-                            : nullptr;
+  GstElement* mux = muxer_element(m_pipeline);
   if (acaps == nullptr || mux == nullptr) {
     if (acaps != nullptr) { gst_object_unref(acaps); }
     if (mux != nullptr) { gst_object_unref(mux); }
@@ -1774,9 +2004,7 @@ auto output::degrade_audio_branch(std::string_view reason) -> void
     GstElement* acaps =
         m_pipeline != nullptr ? gst_bin_get_by_name(GST_BIN(m_pipeline), "acaps")
                               : nullptr;
-    GstElement* mux =
-        m_pipeline != nullptr ? gst_bin_get_by_name(GST_BIN(m_pipeline), "mux")
-                              : nullptr;
+    GstElement* mux = muxer_element(m_pipeline);
     if (acaps != nullptr) {
       GstPad* caps_src = gst_element_get_static_pad(acaps, "src");
       if (caps_src != nullptr) {
@@ -2191,7 +2419,7 @@ auto output::log_muxer_input() -> void
   if (m_muxer_input_logged || m_pipeline == nullptr) {
     return;
   }
-  GstElement* mux = gst_bin_get_by_name(GST_BIN(m_pipeline), "mux");
+  GstElement* mux = muxer_element(m_pipeline);
   if (mux == nullptr) {
     return;
   }

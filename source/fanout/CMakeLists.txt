@@ -36,6 +36,8 @@ target_sources(fanout_lib ${warning_guard}
     decode_health.h
     recorder.h
     recorder.cpp
+    hls_uploader.h
+    hls_uploader.cpp
 )
 
 target_include_directories(fanout_lib PUBLIC
@@ -47,6 +49,7 @@ target_compile_features(fanout_lib PUBLIC cxx_std_20)
 target_link_libraries(fanout_lib PUBLIC
     receiver_lib
     ring_lib
+    httplib_tls
 )
 
 target_link_libraries(fanout_lib PRIVATE
