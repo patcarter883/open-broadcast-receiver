@@ -61,6 +61,17 @@ target_link_libraries(rist_counter_test PRIVATE control_lib receiver_lib
     Threads::Threads)
 target_compile_features(rist_counter_test PRIVATE cxx_std_20)
 
+# The HLS uploader is pure logic plus httplib (no GStreamer), so it runs in the
+# tests-only lane: one poll pass at a time against a real local server, which is
+# what makes ordering, the `file=` form, delete-on-2xx and retry-on-5xx
+# assertions instead of timing guesses.
+add_executable(hls_uploader_test
+  source/hls_uploader_test.cpp
+  ${CMAKE_SOURCE_DIR}/source/fanout/hls_uploader.cpp)
+target_include_directories(hls_uploader_test PRIVATE ${CMAKE_SOURCE_DIR}/source)
+target_link_libraries(hls_uploader_test PRIVATE httplib_tls Threads::Threads)
+target_compile_features(hls_uploader_test PRIVATE cxx_std_20)
+
 add_executable(appsrc_cap_test source/appsrc_cap_test.cpp)
 target_include_directories(appsrc_cap_test PRIVATE ${CMAKE_SOURCE_DIR}/source)
 target_compile_features(appsrc_cap_test PRIVATE cxx_std_20)
@@ -79,6 +90,8 @@ add_test(NAME connect_url_test COMMAND connect_url_test)
 add_test(NAME relay_srp_test COMMAND relay_srp_test)
 add_test(NAME rist_counter_test COMMAND rist_counter_test)
 add_test(NAME appsrc_cap_test COMMAND appsrc_cap_test)
+add_test(NAME hls_uploader_test COMMAND hls_uploader_test)
+set_tests_properties(hls_uploader_test PROPERTIES TIMEOUT 120)
 
 # The SRP password never reaches a log line. Greps every log sink in source/
 # for a credential, and every logged URL for the query that carries one; see

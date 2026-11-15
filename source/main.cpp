@@ -684,6 +684,26 @@ auto main(int argc, char** argv) -> int
       return false;
     }
 
+    // HLS segments are 2 s and splitmuxsink cuts on keyframes, so a transcode
+    // GOP that does not divide the segment leaves the cut to the next keyframe
+    // and the segment runs long. Warned, never refused: the stream still
+    // publishes, and the GOP is the portal's decision.
+    const int segment_frames = cfg.source.fps > 0 ? cfg.source.fps * 2 : 0;
+    for (const output_config& out : cfg.outputs) {
+      if (out.type != output_proto::hls
+          || out.transcode.target == transcode_target::none
+          || out.transcode.gop <= 0 || segment_frames <= 0) {
+        continue;
+      }
+      if (segment_frames % out.transcode.gop != 0) {
+        stderr_log("output " + out.id + ": transcode gop "
+                   + std::to_string(out.transcode.gop)
+                   + " does not divide the " + std::to_string(segment_frames)
+                   + " frame (2 s) hls segment; segments will run to the next "
+                     "keyframe\n");
+      }
+    }
+
     // ---- construction: ring → decoder → outputs → recorder → RIST ----
     // A new session starts without the previous session's recorded failure.
     {
@@ -704,6 +724,10 @@ auto main(int argc, char** argv) -> int
     // (<=5 s per pipeline) and non-fatal: a failed render still brings the
     // session up, live-only, with the reason in /status.standby.degraded.
     es_sources es {};
+    // The DECLARED ingest codec, set whether or not the ES path is on: an hls
+    // copy output chooses the parser in front of its segmenter from it (h264 or
+    // h265, both remuxed without a re-encode).
+    es.video_codec = cfg.in_codec;
     if (cfg.standby.enabled) {
       const int ring_kbps =
           std::max(cfg.standby.bitrate_kbps, cfg.ingest.bandwidth);
@@ -831,7 +855,6 @@ auto main(int argc, char** argv) -> int
         // ring stays empty simply feeds no audio, exactly as today's ts path
         // does for a video-only source.
         es.audio = sess.es_audio.get();
-        es.video_codec = cfg.in_codec;
       }
     }
 

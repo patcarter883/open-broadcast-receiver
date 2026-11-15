@@ -40,6 +40,9 @@ constexpr int k_rtt_max_max = 60000;
 constexpr int k_reorder_max = 10000;
 constexpr int k_default_rtmp_port = 1935;
 constexpr int k_default_rtmps_port = 443;
+// An hls output addresses its ingest over TLS: the URL is an https URL and 443
+// is the port every ingest URL omits.
+constexpr int k_default_https_port = 443;
 // The listen URL an ingest config carries when nobody configured one. A
 // connect-mode ingest must leave it exactly here (validate_ingest).
 constexpr std::string_view k_default_listen_url = "rist://@[::]:5000";
@@ -179,6 +182,8 @@ auto expected_scheme(output_proto proto) -> const char*
       return "srt";
     case output_proto::rist:
       return "rist";
+    case output_proto::hls:
+      return "https";
   }
   return "";
 }
@@ -193,6 +198,8 @@ auto default_port(output_proto proto) -> int
     case output_proto::srt:
     case output_proto::rist:
       return 0;  // must be explicit
+    case output_proto::hls:
+      return k_default_https_port;
   }
   return 0;
 }
@@ -439,6 +446,8 @@ auto to_string(output_proto proto) noexcept -> const char*
       return "srt";
     case output_proto::rist:
       return "rist";
+    case output_proto::hls:
+      return "hls";
   }
   return "rtmp";
 }
@@ -483,6 +492,8 @@ auto parse_output_proto(std::string_view str, output_proto& out) noexcept
     out = output_proto::srt;
   } else if (str == "rist") {
     out = output_proto::rist;
+  } else if (str == "hls") {
+    out = output_proto::hls;
   } else {
     return false;
   }
@@ -859,6 +870,33 @@ auto required_elements(output_proto proto,
         reqs.push_back({{"mpegtsmux"}, true});
       }
       break;
+    case output_proto::hls:
+      // The segmenter is the destination: splitmuxsink cuts the transport
+      // stream and its own muxer (mpegtsmux) is what an audio branch links
+      // into, so both are base-chain requirements in every mode.
+      reqs = {{{"appsrc"}, false},
+              {{"splitmuxsink"}, false},
+              {{"mpegtsmux"}, false}};
+      if (transcode_on) {
+        // The audio branch re-encodes the source into AAC-LC/48k/stereo; the
+        // video side is the shared decode chain below.
+        reqs.push_back({{"tsparse"}, true});
+        reqs.push_back({{"aacparse"}, true});
+        reqs.push_back({{"avdec_aac"}, true});
+        reqs.push_back({{"audioconvert"}, true});
+        reqs.push_back({{"audioresample"}, true});
+        reqs.push_back({{"avenc_aac"}, true});
+      } else {
+        // Copy: the demux/parser pair in front of the segmenter, chosen by the
+        // declared ingest codec (h264/h265 both remux into MPEG-TS) — or, with
+        // the standby slate on, the same parser over the ES appsrc.
+        reqs.push_back({{"tsparse"}, false});
+        reqs.push_back({{"tsdemux"}, false});
+        reqs.push_back({{"queue"}, false});
+        reqs.push_back({{"aacparse"}, false});
+        reqs.push_back({transcode_source_parser_alternatives(in_codec), false});
+      }
+      break;
   }
 
   if (!transcode_on) {
@@ -896,6 +934,17 @@ auto validate_transcode_targets(const receiver_config& cfg,
                   std::format("outputs[{}].transcode.codec", idx),
                   "av1 -> rtmp/rtmps is not supported (no video/x-av1 in "
                   "flvmux/eflvmux); send av1 over srt or rist");
+    }
+    // The HLS ingest rows are H.264 and HEVC only: mpegtsmux can carry AV1
+    // (a private stream with the AV1G registration) and YouTube's HLS ingest
+    // does not accept it, so a transcode to av1 on hls is refused at /start
+    // rather than published into a destination that drops the stream.
+    if (out.type == output_proto::hls
+        && out.transcode.target == transcode_target::av1) {
+      return fail("bad_combination",
+                  std::format("outputs[{}].transcode.codec", idx),
+                  "av1 -> hls is not supported (HLS ingest carries H.264 and "
+                  "H.265 only); send av1 over srt or rist");
     }
     // A scale needs an encoder to apply it. A copy output is a passthrough, so
     // dropping the scale silently would hand the destination a resolution the
@@ -1043,6 +1092,7 @@ auto validate_config(receiver_config& cfg) -> validation_result
 
   std::unordered_set<std::string> seen_ids;
   bool any_copy_rtmp = false;
+  bool any_copy_hls = false;
   for (std::size_t idx = 0; idx < cfg.outputs.size(); ++idx) {
     output_config& out = cfg.outputs[idx];
     const std::string field = std::format("outputs[{}]", idx);
@@ -1085,6 +1135,31 @@ auto validate_config(receiver_config& cfg) -> validation_result
     if (is_rtmp && out.transcode.target == transcode_target::none) {
       any_copy_rtmp = true;
     }
+
+    if (out.type == output_proto::hls) {
+      // The URL is the complete ingest base URL and is carried verbatim into
+      // every segment PUT — path, query and all of its auth parameters. A
+      // userinfo would have to be stripped before the PUT, so it is refused
+      // rather than silently dropped: the ingest URL is where the credentials
+      // belong.
+      const std::size_t scheme_end = out.url.find("://");
+      const std::size_t authority_end =
+          out.url.find_first_of("/?", scheme_end + 3);
+      const std::string_view authority =
+          std::string_view(out.url).substr(scheme_end + 3,
+                                           authority_end == std::string::npos
+                                               ? std::string::npos
+                                               : authority_end - scheme_end - 3);
+      if (authority.find('@') != std::string_view::npos) {
+        return fail("bad_url",
+                    field + ".url",
+                    "hls URLs carry no credentials in the userinfo; the ingest "
+                    "URL carries its own auth parameters");
+      }
+      if (out.transcode.target == transcode_target::none) {
+        any_copy_hls = true;
+      }
+    }
   }
 
   // Fail early on the declared hint (TRANSPORT_PROFILE §1.2): copy-only fan-out
@@ -1095,6 +1170,16 @@ auto validate_config(receiver_config& cfg) -> validation_result
     return fail("rtmp_codec_unsupported",
                 "source.codec",
                 "rtmp/rtmps outputs require h264 unless they transcode");
+  }
+
+  // An hls copy output remuxes the arriving elementary stream into MPEG-TS,
+  // which carries H.264 and H.265 — not the AV1 the ingest also accepts over
+  // RIST. Refused as a combination (the codec is legal, the pairing is not).
+  if (any_copy_hls && cfg.in_codec == codec::av1) {
+    return fail("bad_combination",
+                "source.codec",
+                "hls copy outputs accept h264/h265 sources; an av1 ingest needs "
+                "a transcode target");
   }
 
   return {};

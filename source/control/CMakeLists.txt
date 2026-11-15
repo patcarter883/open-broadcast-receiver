@@ -23,5 +23,6 @@ target_compile_features(control_lib PUBLIC cxx_std_20)
 target_link_libraries(control_lib PUBLIC
     receiver_lib
     nlohmann_json::nlohmann_json
+    httplib_tls
     Threads::Threads
 )

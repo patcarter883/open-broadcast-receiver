@@ -410,6 +410,155 @@ auto test_address_order() -> void
   }
   std::puts("ok: address order prefers IPv4");
 }
+// ---------------------------------------------------------------------------
+auto test_hls() -> void
+{
+  // Type <-> string, and the scheme/port that follow from it. The enum's
+  // integer value is the wire contract, so it is asserted rather than assumed.
+  {
+    output_proto proto = output_proto::rtmp;
+    expect(parse_output_proto("hls", proto), "parse hls");
+    expect(proto == output_proto::hls, "parsed value is hls");
+    expect(std::string(to_string(output_proto::hls)) == "hls", "to_string hls");
+    expect(static_cast<int>(output_proto::hls) == 4,
+           "hls is appended as 4 (order is wire contract)");
+    // The scheme and port follow from the type: the URL an hls output carries
+    // is an https URL, and 443 is what it resolves to when the URL omits it
+    // (asserted through validation below).
+    expect(!parse_output_proto("hls_upload", proto), "unknown type rejected");
+  }
+
+  // The URL is the complete ingest base URL: path and query are kept, the port
+  // defaults to 443, and credentials are refused rather than stripped.
+  {
+    receiver_config cfg = make_cfg();
+    cfg.outputs[0] = make_output("yt-hls",
+                                 output_proto::hls,
+                                 "https://a.upload.youtube.com/"
+                                 "http_upload_hls?cid=abc&copy=0",
+                                 "");
+    expect(validate_config(cfg).ok, "hls ingest URL accepted");
+    expect(cfg.outputs[0].host == "a.upload.youtube.com", "hls host parsed");
+    expect(cfg.outputs[0].port == 443, "hls port defaults to 443");
+    expect(cfg.outputs[0].path == "/http_upload_hls", "hls path parsed");
+  }
+  {
+    receiver_config cfg = make_cfg();
+    cfg.outputs[0] = make_output(
+        "h", output_proto::hls, "http://a.upload.youtube.com/x?y=1", "");
+    const auto res = validate_config(cfg);
+    expect(!res.ok && res.error_code == "bad_url",
+           "an hls URL must be https");
+  }
+  {
+    receiver_config cfg = make_cfg();
+    cfg.outputs[0] = make_output("h",
+                                 output_proto::hls,
+                                 "https://user:pw@a.upload.youtube.com/x?y=1",
+                                 "");
+    const auto res = validate_config(cfg);
+    expect(!res.ok && res.error_code == "bad_url"
+               && res.field == "outputs[0].url",
+           "userinfo in an hls URL is refused");
+    // An '@' in the query is data, not userinfo: the check is on the authority.
+    cfg.outputs[0].url = "https://a.upload.youtube.com/x?tag=a@b";
+    expect(validate_config(cfg).ok, "an @ inside the query is not credentials");
+  }
+  {
+    receiver_config cfg = make_cfg();
+    cfg.outputs[0] = make_output("h", output_proto::hls,
+                                 "https://a.upload.youtube.com/a/../b?y=1", "");
+    expect(validate_config(cfg).ok, "an hls URL needs no explicit port");
+    cfg.outputs[0].url = "https://a.upload.youtube.com:8443/http_upload_hls";
+    expect(validate_config(cfg).ok, "an explicit hls port is honoured");
+    expect(cfg.outputs[0].port == 8443, "explicit hls port parsed");
+  }
+
+  // Copy mode takes the codecs MPEG-TS carries — H.265 copy is the feature —
+  // and refuses AV1, which HLS ingest does not carry.
+  {
+    receiver_config cfg = make_cfg();
+    cfg.outputs[0] = make_output("h", output_proto::hls,
+                                 "https://a.upload.youtube.com/x?y=1", "");
+    cfg.in_codec = codec::h264;
+    expect(validate_config(cfg).ok, "h264 copy -> hls allowed");
+    cfg.in_codec = codec::h265;
+    expect(validate_config(cfg).ok, "h265 copy -> hls is the feature");
+    cfg.in_codec = codec::av1;
+    const auto res = validate_config(cfg);
+    expect(!res.ok && res.error_code == "bad_combination"
+               && res.field == "source.codec",
+           "av1 copy -> hls refused as a bad combination");
+    cfg.outputs[0].transcode.target = transcode_target::h264;
+    expect(validate_config(cfg).ok,
+           "av1 -> hls through a transcode target is legal");
+  }
+
+  // Transcode targets: H.264 and HEVC reach the HLS ingest, AV1 does not.
+  {
+    receiver_config cfg = make_cfg();
+    cfg.outputs[0] = make_output("h", output_proto::hls,
+                                 "https://a.upload.youtube.com/x?y=1", "");
+    cfg.in_codec = codec::av1;
+    cfg.outputs[0].transcode.target = transcode_target::av1;
+    const auto res = validate_transcode_targets(cfg, false);
+    expect(!res.ok && res.error_code == "bad_combination"
+               && res.field == "outputs[0].transcode.codec",
+           "av1 transcode target -> hls refused");
+    cfg.outputs[0].transcode.target = transcode_target::h265;
+    expect(validate_transcode_targets(cfg, false).ok,
+           "h265 -> hls transcode needs no FLV muxer");
+    expect(validate_transcode_targets(cfg, true).ok,
+           "the enhanced-rtmp flag is irrelevant to hls");
+  }
+
+  // Preflight: the segmenter and its muxer are base-chain requirements, and the
+  // parser in front of them follows the declared source codec.
+  {
+    const auto reqs = required_elements(output_proto::hls,
+                                        transcode_config {},
+                                        codec::h265);
+    const auto names = [&reqs](const std::string& name) -> bool
+    {
+      return std::ranges::any_of(
+          reqs, [&name](const element_requirement& req) -> bool
+          { return std::ranges::find(req.names, name) != req.names.end(); });
+    };
+    expect(names("splitmuxsink") && names("mpegtsmux"),
+           "hls requires the segmenter and its muxer");
+    expect(names("h265parse") && !names("h264parse"),
+           "the hls copy parser follows the declared codec");
+    const element_present_fn no_muxer = [](const char* name) -> bool
+    { return std::string_view {name} != "mpegtsmux"; };
+    const auto miss = first_missing_requirement(reqs, no_muxer);
+    expect(miss.has_value() && miss->element == "mpegtsmux"
+               && !miss->transcode,
+           "a missing mpegtsmux is a base-chain element_unavailable");
+
+    transcode_config tcfg;
+    tcfg.target = transcode_target::h264;
+    const auto tr_reqs =
+        required_elements(output_proto::hls, tcfg, codec::h264);
+    const auto tr_has = [&tr_reqs](const std::string& name) -> bool
+    {
+      return std::ranges::any_of(
+          tr_reqs, [&name](const element_requirement& req) -> bool
+          { return std::ranges::find(req.names, name) != req.names.end(); });
+    };
+    expect(tr_has("vah264enc") && tr_has("h264parse") && tr_has("tsdemux"),
+           "an hls transcode output requires the shared chain and its parser");
+  }
+
+  // Schema 6 is what this build speaks.
+  {
+    expect(k_schema_version == 6, "this build speaks schema_version 6");
+    receiver_config cfg = make_cfg();
+    cfg.schema_version = k_schema_version;
+    expect(validate_config(cfg).ok, "schema 6 accepted");
+  }
+  std::puts("ok: hls");
+}
+
 }  // namespace
 
 auto main() -> int
@@ -419,6 +568,7 @@ auto main() -> int
   test_egress_pinning();
   test_transcode();
   test_address_order();
+  test_hls();
   std::puts("validate_test: ALL OK");
   return 0;
 }

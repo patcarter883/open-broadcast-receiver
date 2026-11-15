@@ -1,10 +1,16 @@
 # CONTRACT.md — encoder ⇄ receiver control & telemetry contract
 
-Date: 2026-11-08 (schema_version 5 — standby/slate source + source geometry)
+Date: 2026-11-15 (schema_version 6 — `hls` outputs)
 Status: FINAL for v5. This is the shared source of truth both repos implement. The receiver implements the **server**
 side, the encoder implements the **client** side. Any change is additive and bumps nothing unless `schema_version` is
 incremented.
 
+> **v6 additions (2026-11-15).** `outputs[].type` gains **`hls`**: a segmented destination that `PUT`s 2 s
+> MPEG-TS segments to an HTTP(S) ingest URL, which is how an H.265 ingest reaches YouTube (its RTMP/RTMPS ingest
+> is H.264 only). Additive — an encoder that never sends it is unchanged — but a v5 receiver cannot express the
+> type, so the bump is what lets it refuse the body instead of failing the output. **v5 and v4 are still
+> accepted, transitionally** — see §1.
+>
 > **v5 additions (2026-11-08).** A `standby` object at the top level of `POST /start` (a slate/source the receiver
 > can hold on air when live media is absent; **disabled unless asked for**) and `source.width`/`height`/`fps`
 > (the arriving picture's geometry; `0` = unknown). Both are optional and additive: a v3/v4 body's meaning is
@@ -34,13 +40,14 @@ The media plane (RIST/UDP, MPEG-TS) is described in GSTREAMER.md.
 - Protocol: **HTTP/1.1**. Server: `httplib::Server` (cpp-httplib) in the receiver. Client: `httplib::Client`
   in the encoder.
 - Content type: `application/json` for all request and response bodies (except `GET /healthz` response, also JSON).
-- Every request and response body carries `"schema_version"` (integer); this build speaks **5** and echoes 5.
+- Every request and response body carries `"schema_version"` (integer); this build speaks **6** and echoes 6.
 - A request whose `schema_version` the receiver does not support is rejected with **400 `invalid_schema`**.
-  **`4` is accepted transitionally** (2026-11-08): the encoder lives in a *different* repository
-  (`open-broadcast-encoder`) that still sends 4, so refusing it would break every running session. A v4 body
-  cannot express `standby`, so it is read with `standby.enabled = false` whatever the body says; there is **no
-  other difference between 4 and 5**. This acceptance is to be **removed** once the encoder sends 5. A v1/v2/v3
-  body is still rejected — there is no compatibility shim for those.
+  **`5` and `4` are accepted transitionally** (2026-11-15): the encoder lives in a *different* repository
+  (`open-broadcast-encoder`) that has not been updated yet, so refusing them would break every running session.
+  A v4 body cannot express `standby`, so it is read with `standby.enabled = false` whatever the body says; there
+  is **no other difference between 4, 5 and 6** (a body that never names an `hls` output means the same thing in
+  all three). This acceptance is to be **removed** once the encoder sends 6. A v1/v2/v3 body is still rejected —
+  there is no compatibility shim for those.
 - Default bind: receiver `--control-port` (default **8080**) on **`127.0.0.1`** (changed 2026-07-18, FIXPLAN M1.1).
   A non-loopback `--bind` with an **empty token refuses to start** unless the explicit `--allow-unauthenticated`
   flag is passed; no-auth mode logs a prominent warning at every startup. Optional TLS via
@@ -74,15 +81,15 @@ existing C++ `enum class` values, whose **integer order is fixed** and must not 
 | JSON field | JSON values (string) | C++ enum (`lib.h`) | int order |
 |----------------|-----------------------------|-------------------------------|-----------|
 | `source.codec` | `"h264"`, `"h265"`, `"av1"` | `enum class codec : uint8_t` | 0,1,2 |
-| `outputs[].type` | `"rtmp"`, `"rtmps"`, `"srt"`, `"rist"` | `enum class output_proto : uint8_t` | 0,1,2,3 |
+| `outputs[].type` | `"rtmp"`, `"rtmps"`, `"srt"`, `"rist"`, `"hls"` | `enum class output_proto : uint8_t` | 0,1,2,3,4 |
 | `outputs[].transcode.codec` | `"h264"`, `"h265"` | `enum class transcode_target : uint8_t` | 0,1,2 |
 
 A receiver MUST reject an unknown enum string with **400 `bad_enum`** naming the offending `field`.
 On the wire `transcode.codec` accepts only `"h264"`/`"h265"` (§4): `transcode_target::none` is the internal value
-for "no `transcode` block" and is never sent. `"av1"` IS a valid transcode target (YouTube accepts AV1
-ingestion over RTMP/RTMPS — see its live encoder settings), but only where the container can carry it:
-MPEG-TS (srt/rist). An `av1` target on rtmp/rtmps is rejected as
-`bad_enum`. There is no `video.encoder` enum — an output's encoder, when it has one, is implied by
+for "no `transcode` block" and is never sent. `"av1"` IS a valid transcode target, but only where the
+container can carry it: MPEG-TS (srt/rist). **No live destination this build serves accepts AV1**: YouTube's
+RTMP/RTMPS ingest is H.264 only and its HLS ingest carries H.264 and HEVC only (Google's ingestion-protocol
+comparison), so an `av1` target on rtmp/rtmps is rejected as `bad_enum` and on hls as `bad_combination`. There is no `video.encoder` enum — an output's encoder, when it has one, is implied by
 `transcode.codec` and never selected independently. Audio is never declared: AAC passes through to
 FLV; a non-AAC audio ES degrades rtmp outputs to video-only (§4 validation) rather than failing them.
 
@@ -119,7 +126,7 @@ idempotency comparison, so idempotency is judged on the effective config.
 Top level:
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
-| `schema_version` | int | yes | must equal **5**; **4 is accepted transitionally** (§1) and forces `standby.enabled = false` |
+| `schema_version` | int | yes | must equal **6**; **5 and 4 are accepted transitionally** (§1) and a v4 body forces `standby.enabled = false` |
 | `session_id` | string | yes | opaque; echoed back; used for idempotency/stop matching |
 | `ingest` | object | no | RIST listener config; CLI recovery flags are authoritative over it |
 | `source` | object | yes | the codec (and, from v5, the geometry) arriving over RIST — see below |
@@ -178,14 +185,24 @@ once), never the render. The entrypoint maps `OBR_STANDBY=0`/`false` to `--no-st
 | Field | Type | Required | Notes |
 |-------|------|----------|-------|
 | `id` | string | yes | unique within body; echoed in `/status`, `/stats`, logs |
-| `type` | enum output_proto | yes | |
-| `url` | string | yes | scheme MUST match `type`; validated, **never echoed**; srt/rist URLs require an explicit port |
-| `key_or_streamid` | string | no | RTMP stream key / SRT streamid / RIST n/a; **never echoed or logged** |
+| `type` | enum output_proto | yes | `rtmp`/`rtmps`/`srt`/`rist`/`hls` |
+| `url` | string | yes | scheme MUST match `type`; validated, **never echoed**; srt/rist URLs require an explicit port; an `hls` URL is the **complete ingest base URL** (see below) |
+| `key_or_streamid` | string | no | RTMP stream key / SRT streamid / RIST n/a; unused by `hls`; **never echoed or logged** |
 | `transcode` | object | no | opt-in transcode tier; **absent means copy** (the default). See below. |
 
 Bounds: **max 8 outputs** per session (server-enforced; hosted plans clamp lower at the backplane). Duplicate
 `id` ⇒ 400 `bad_enum` field `outputs[].id`; unknown `type` ⇒ 400 `bad_enum`; scheme/type mismatch or unparsable
 URL ⇒ 400 `bad_url` naming `outputs[i].url`.
+
+`hls` (schema_version 6) is the **segmented** destination: the receiver cuts the transport stream into 2 s
+MPEG-TS segments and `PUT`s each one to the ingest URL. Its `url` is the complete ingest base URL, absolute and
+`https` — host, path (`/http_upload_hls`) and **all query parameters**, which carry the ingest's own auth. The
+per-segment request is `url` + `&`/`?` + `file=<segment-name>`; the receiver neither adds nor rewrites a
+parameter. No credentials are accepted in the URL's userinfo (400 `bad_url`): they belong in that query.
+`key_or_streamid` is unused. Copy mode carries H.264 **and H.265** (the point of the type — HLS is YouTube's only
+HEVC path); an `av1` source with no `transcode` block is refused as 400 `bad_combination` on `source.codec`, and
+an `av1` transcode target is refused as 400 `bad_combination` on `outputs[i].transcode.codec`. Copy `h265` →
+`hls` is allowed.
 
 `outputs[].transcode` (all members optional except `codec`; absent `codec` or absent object ⇒ copy-only):
 | Field | Type | Default | Notes |
@@ -233,8 +250,8 @@ and never restart anything.
 The PSK travels via the librist settings struct — never inside any URL.
 
 ### Validation (receiver, before anything launches)
-- `schema_version` other than **5** (or the transitional **4**, §1) ⇒ **400 `invalid_schema`**. A v1/v2/v3 body is
-  rejected here. When a body declares 4, `standby.enabled` is forced `false` before anything is built.
+- `schema_version` other than **6** (or the transitional **5**/**4**, §1) ⇒ **400 `invalid_schema`**. A v1/v2/v3
+  body is rejected here. When a body declares 4, `standby.enabled` is forced `false` before anything is built.
 - Any `ingest.*` numeric out of bounds ⇒ **400 `out_of_range`** naming the field; bad `rist_listen` scheme ⇒
   **400 `bad_url`**.
 - Any `standby.*` numeric out of bounds (§4 table) ⇒ **400 `out_of_range`** naming the field (e.g.
@@ -243,6 +260,10 @@ The PSK travels via the librist settings struct — never inside any URL.
   split applies to `source.width`/`height`/`fps`.
 - Unknown `source.codec` / `outputs[].type` / `outputs[].transcode.codec` ⇒ **400 `bad_enum`** naming the field
   (`transcode.codec` accepts only `h264`/`h265`; `"av1"` is `bad_enum`).
+- **Codec/carrier pairings that cannot work are `bad_combination`**, not `bad_enum`: the codec is legal, the
+  pairing is not. `source.codec = "av1"` with a copy `hls` output names `source.codec`;
+  `transcode.codec = "av1"` on an `hls` output names `outputs[i].transcode.codec`. HLS ingest carries H.264 and
+  H.265 only.
 - **Egress validation (SSRF/rebinding resistance):** every output host is resolved and vetted — loopback,
   link-local (incl. the cloud metadata range), RFC1918/ULA/CGNAT, multicast and the configured
   `--egress-deny` CIDRs are rejected with **400 `forbidden_destination`** naming the output **id** (never the
@@ -254,14 +275,16 @@ The PSK travels via the librist settings struct — never inside any URL.
   multicast stay blocked. (rtmps connects by hostname — TLS certificate validation is the rebinding defence
   there; see DECISIONS.md.)
 - Required mux/sink element absent from the GStreamer registry (`flvmux`, `rtmp2sink`, `srtsink`, `ristsink`,
-  `tsdemux`, `h264parse`, `aacparse`, `tsparse`) ⇒ **400 `element_unavailable`** naming the element. An element
+  `splitmuxsink`, `mpegtsmux`, `tsdemux`, `h264parse`, `h265parse`, `aacparse`, `tsparse`) ⇒ **400
+  `element_unavailable`** naming the element. An `hls` output's parser is the one for the declared source codec
+  (`h264parse` for h264, `h265parse` for h265), so an H.265 copy session preflights `h265parse`. An element
   from an **opt-in transcode chain** is probed with alternatives (hardware VAAPI/RADV first, software fallback
   second) and, when no alternative is present, ⇒ **400 `transcode_unavailable`** naming the element, field
   `outputs[i].transcode.codec`. Both are checked synchronously at `/start`. (`encoder_unavailable` does not exist:
   the transcode chain implies its own encoder from `transcode.codec`.)
 - **h265 transcode → RTMP/RTMPS is opt-in.** `outputs[].transcode.codec = "h265"` on an rtmp/rtmps output is
   rejected **400 `bad_enum`** (field `outputs[i].transcode.codec`) unless the receiver was started with
-  `--allow-enhanced-rtmp`: H.265 requires the Enhanced FLV muxer (`eflvmux`) and platform eRTMP-HEVC support varies. **The chain is currently UNVERIFIED and looks broken** — a live `eflvmux` mux reads back as H.263 from two independent demuxers; the flag defaults off and must stay off until `flv-track-mode` is set correctly *and* a real eRTMP-HEVC destination accepts the stream (see DECISIONS DT-9 / plan §5.2). H.265 is verified over SRT/RIST.
+  `--allow-enhanced-rtmp`: H.265 requires the Enhanced FLV muxer (`eflvmux`) and platform eRTMP-HEVC support varies. **The chain is currently UNVERIFIED and looks broken** — a live `eflvmux` mux reads back as H.263 from two independent demuxers; the flag defaults off and must stay off until `flv-track-mode` is set correctly *and* a real eRTMP-HEVC destination accepts the stream (see DECISIONS DT-9 / plan §5.2). H.265 is verified over SRT/RIST, and over `hls` (copy or transcode).
   h264 → RTMP and h265 → SRT/RIST never require the flag.
 - **rtmp/rtmps egress needs AVC.** `rtmp_codec_unsupported` (400) fires **only when `source.codec != "h264"` AND at
   least one rtmp/rtmps output has no `transcode` block** — a copy-only rtmp output cannot carry a non-H.264 ES into
@@ -287,7 +310,7 @@ The echo carries **id and type only** — URLs and keys are never echoed.
 ### Error responses
 - **400** invalid input:
   ```json
-  { "ok": false, "schema_version": 5, "error_code": "invalid_schema|bad_url|bad_enum|out_of_range|forbidden_destination|element_unavailable|transcode_unavailable|rtmp_codec_unsupported", "message": "human readable", "field": "outputs[1].transcode.codec" }
+  { "ok": false, "schema_version": 6, "error_code": "invalid_schema|bad_url|bad_enum|bad_combination|out_of_range|forbidden_destination|element_unavailable|transcode_unavailable|rtmp_codec_unsupported", "message": "human readable", "field": "outputs[1].transcode.codec" }
   ```
 - **401** unauthenticated: `{ "ok": false, "error_code": "unauthorized" }` (no schema parsing required).
 - **409** already running:
@@ -431,7 +454,9 @@ domain). The handler reads atomics/snapshots only; it MUST NOT take pipeline loc
   guard reports 475457 bytes against 470601 the sink received (1.01x); the residual is the sink element's
   not-yet-flushed buffer and the destination's own framing.
 - **`outputs[].frames_published_total`.** Cumulative media buffers handed to that same sink pad (one per FLV tag /
-  TS packet group, so it counts audio tags too when an audio branch is live).
+  TS packet group, so it counts audio tags too when an audio branch is live). On an `hls` output there is no sink
+  pad: both counters are incremented by the uploader, one frame per segment and its byte length, at the moment the
+  ingest answers 2xx — so a segment still being retried is not counted.
 - **`outputs[].bytes_sent`.** The same sink-pad measure as `bytes_published_total`, serialised from that one value
   under the name older agents read, so the two can never disagree. It is the only field name that means socket /
   sink-pad egress, and it is not the appsrc-push sum.

@@ -38,14 +38,22 @@ enum class codec : std::uint8_t
   av1
 };
 
-// Output protocols for the copy-only fan-out (CONTRACT §3, schema_version 2).
-// The integer order is wire contract — do not renumber.
+// Output protocols for the copy-only fan-out (CONTRACT §3, schema_version 2;
+// `hls` added in schema_version 6). The integer order is wire contract — do not
+// renumber.
+//
+// `hls` is the segmented destination: the output cuts its transport stream into
+// 2 s MPEG-TS segments and PUTs each one to an HTTP(S) ingest URL. It exists
+// because H.264 is the only video codec RTMP/RTMPS carries on YouTube, whose
+// only HEVC path is HLS ingest — so "H.265 to YouTube" is this output type, not
+// a new encoder.
 enum class output_proto : std::uint8_t
 {
   rtmp,
   rtmps,
   srt,
-  rist
+  rist,
+  hls
 };
 
 // Opt-in transcode tier (schema_version 3): an output with
@@ -202,7 +210,12 @@ struct receiver_defaults
 //
 // 5: the optional top-level `standby` object (the slate/standby source) and the
 // optional source geometry (source.width/height/fps). Also purely additive.
-inline constexpr int k_schema_version = 5;
+//
+// 6: outputs[].type gains "hls" (segmented MPEG-TS pushed to an HTTP(S) ingest
+// URL). Additive for both sides — an encoder that never sends it is unchanged —
+// but a v5 receiver does not know the type, so the bump is what lets it refuse
+// the body instead of failing the output at build time.
+inline constexpr int k_schema_version = 6;
 inline constexpr std::size_t k_max_outputs = 8;
 
 // The arriving picture's geometry (schema_version 5). /start carried
