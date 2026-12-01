@@ -1,6 +1,6 @@
 # Rig workflow
 
-Applies to every repo in the JPEG XS camera rig.
+Applies to every repo in the camera rig.
 
 1. The main repo checkout ALWAYS remains on the default branch. Never change the
    branch checked out there: no `git checkout`, `git switch`, `git stash` or

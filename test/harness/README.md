@@ -460,7 +460,7 @@ Two things keep 720p at ingest rate:
 
 Proves the standby fan-out keeps **one** RTMP publish alive across slate → live
 → slate, across an encoder restart whose timestamps begin at the origin again,
-and for a video-only ingest (the JPEG XS camera-link shape).
+and for a video-only ingest (an input with no audio branch).
 
     test/harness/standby_fanout_e2e.sh                    # all three scenarios
     test/harness/standby_fanout_e2e.sh --scenarios "1"    # just the first

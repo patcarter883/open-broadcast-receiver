@@ -16,7 +16,7 @@
 #      the switch and the sink must never log a disconnect. This is the case that
 #      justifies the re-stamper: without it the second feed's PTS drags the
 #      muxed timeline back to zero and flv clients see a jump.
-#   3. a video-only ingest (the JPEG XS camera-link shape). The slate carries
+#   3. a video-only ingest (an input with no audio branch). The slate carries
 #      audio, so the muxer's audio pad exists for the whole session; a video-only
 #      source must still publish and must not park the muxer waiting for an audio
 #      pad that will never carry a buffer.
@@ -592,7 +592,7 @@ scenario_2() {
 
 scenario_3() {
   SCENARIO=3
-  banner 3 "video-only ingest (JPEG XS camera-link shape)"
+  banner 3 "video-only ingest (no audio branch)"
   use_ports 2
   setup_session s3
 
