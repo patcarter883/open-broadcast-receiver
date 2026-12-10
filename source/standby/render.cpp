@@ -504,17 +504,18 @@ auto plan_slate(const slate_request& req,
     overlays += scaled_overlay(req.brand_path, -inset, inset, box_w, box_h);
   }
 
-  // videoconvert + NV12 is not cosmetic: the VA encoders' only system-memory
-  // sink format is NV12 (vah264enc rejects I420 outright) while the overlays
-  // work best on the packed formats, so the conversion is stated rather than
-  // left to negotiation.
+  // I420, not NV12: the slate encoder list is software-only, and SVT-AV1
+  // (av1enc) accepts only I420 — an NV12 capsfilter here fails to link the
+  // AV1 slate outright. x264enc/x265enc take I420 natively, so one stated
+  // format serves all three. (NV12 was a VA-encoder requirement; the VA
+  // elements left this list when the slate became CPU-only.)
   plan.video_pipeline = std::format(
       "videotestsrc pattern=black num-buffers={} ! "
       "video/x-raw,width={},height={},framerate={}/1,format=I420 ! "
       "{}"
       "textoverlay text=\"{}\" font-desc=\"Sans 48\" halignment=center "
       "valignment=bottom ! "
-      "videoconvert ! video/x-raw,format=NV12 ! "
+      "videoconvert ! video/x-raw,format=I420 ! "
       "{} ! {} ! {} ! filesink location=\"{}\"",
       2 * req.fps, req.width, req.height, req.fps, overlays,
       escape_pipeline_value(req.text),
