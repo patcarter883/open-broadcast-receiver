@@ -94,14 +94,67 @@ static void on_demux_pad_added(GstElement* /*demux*/, GstPad* pad, gpointer data
       return;
     }
     GstPadLinkReturn lr = GST_PAD_LINK_REFUSED;
+    bool linked = false;
     GstPad* sink = gst_element_get_static_pad(vqueue, "sink");
     if (sink != nullptr) {
-      if (!gst_pad_is_linked(sink)) {
-        lr = gst_pad_link(pad, sink);
+      std::unique_lock<std::mutex> guard;
+      if (targets->lock != nullptr) {
+        guard = std::unique_lock<std::mutex>(*targets->lock);
+      }
+      const bool same_pad = targets->video_pad == pad;
+      if (same_pad) {
+        // A duplicate of the pad already feeding the branch: nothing to do.
+        linked = true;
+      } else {
+        if (gst_pad_is_linked(sink) && targets->video_pad != nullptr) {
+          // An encoder restart changed the PIDs; retire the dead pad so the
+          // branch starts accepting the replacement. Without this the queue
+          // stays attached to a pad that will never carry another buffer and
+          // `decoded` freezes while the demux keeps announcing the new one.
+          GstPad* peer = gst_pad_get_peer(targets->video_pad);
+          const bool holds_ours = peer == sink;
+          if (peer != nullptr) {
+            gst_object_unref(peer);
+          }
+          if (holds_ours) {
+            gst_pad_unlink(targets->video_pad, sink);
+            if (targets->other != nullptr) {
+              GstPad* fsink =
+                  gst_element_request_pad_simple(targets->other, "sink_%u");
+              if (fsink != nullptr) {
+                gst_pad_link(targets->video_pad, fsink);
+                gst_object_unref(fsink);
+              }
+            }
+            fprintf(stderr, "[decoder] video source re-described; retired "
+                            "demux pad %s\n",
+                    GST_PAD_NAME(targets->video_pad) != nullptr
+                        ? GST_PAD_NAME(targets->video_pad)
+                        : "?");
+            gst_object_unref(targets->video_pad);
+            targets->video_pad = nullptr;
+          }
+        }
+        if (!gst_pad_is_linked(sink)) {
+          lr = gst_pad_link(pad, sink);
+          linked = lr == GST_PAD_LINK_OK;
+        } else {
+          // The queue is held by a pad this decoder does not own; leave it.
+          linked = false;
+          lr = GST_PAD_LINK_REFUSED;
+        }
+      }
+      if (linked) {
+        if (targets->video_pad != nullptr && targets->video_pad != pad) {
+          gst_object_unref(targets->video_pad);
+        }
+        if (targets->video_pad != pad) {
+          targets->video_pad = GST_PAD(gst_object_ref(pad));
+        }
       }
       gst_object_unref(sink);
     }
-    if (lr != GST_PAD_LINK_OK) {
+    if (!linked && lr != GST_PAD_LINK_REFUSED) {
       // The branch's caps filter restricts the parse output to what the decoder
       // declares, and a queue forwards that query upstream, so a stream in
       // another profile is refused HERE, at the demux pad, rather than later by
@@ -506,6 +559,14 @@ auto decoder::destroy_pipeline() -> void
     gst_object_unref(m_appsink);
     m_appsink = nullptr;
   }
+  if (m_pad_targets.video_pad != nullptr) {
+    std::lock_guard<std::mutex> guard(m_pad_mutex);
+    if (m_pad_targets.video_pad != nullptr) {
+      gst_object_unref(m_pad_targets.video_pad);
+      m_pad_targets.video_pad = nullptr;
+    }
+  }
+  m_pad_targets = pad_targets {};
   if (pipeline != nullptr) {
     gst_object_unref(pipeline);
   }
@@ -563,7 +624,7 @@ auto decoder::build_pipeline(std::string& err, const std::string& decoder_name)
       destroy_pipeline();
       return false;
     }
-    pad_targets targets {vqueue, adrop, this};
+    pad_targets targets {vqueue, adrop, this, nullptr, &m_pad_mutex};
     m_pad_targets = targets;
     g_signal_connect(demux, "pad-added", G_CALLBACK(on_demux_pad_added),
                      &m_pad_targets);

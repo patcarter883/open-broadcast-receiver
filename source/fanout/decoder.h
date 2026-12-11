@@ -61,6 +61,11 @@ struct pad_targets {
   GstElement* video = nullptr;  // transcode branch: queue -> parser -> decoder
   GstElement* other = nullptr;  // funnel every non-video pad is linked into
   class decoder* owner = nullptr;  // reports a refused video pad's caps
+  // The demux pad currently feeding `video`. An encoder restart changes its
+  // PIDs, so tsdemux announces a REPLACEMENT video pad; the old one must be
+  // retired or the branch keeps a dead pad linked and decoded never advances.
+  GstPad* video_pad = nullptr;
+  std::mutex* lock = nullptr;  // serialises concurrent pad-added callbacks
 };
 
 class decoder
@@ -265,6 +270,9 @@ private:
   // a pointer to this rather than to one element, because both destinations are
   // needed to keep tsdemux flowing.
   pad_targets m_pad_targets;
+  // Serialises the demux pad-added callbacks so a re-describe cannot interleave
+  // with the first link; also owned by m_pad_targets so the callback can lock.
+  std::mutex m_pad_mutex;
   GstBus* m_bus = nullptr;
   // Monotonic timeline for the frames this stage publishes; survives decoder
   // rebuilds so a re-attempt never rewinds the destination's clock.
