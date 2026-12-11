@@ -35,10 +35,6 @@ namespace standby
 // means "no slate at all": no slate branches are built and the stage is a plain
 // demux -> ring publisher that still re-stamps.
 //
-// any_copy_output says that at least one destination copies the stream rather
-// than decoding and re-encoding it. Only then does a mid-GOP join to the live
-// stream matter, so only then does the video switch wait for a keyframe.
-//
 // The rings are the session's rings, owned by the caller. video_ring and
 // audio_ring are written by the stage (one producer each); input is the TS ring
 // the receiver's RIST path fills.
@@ -50,7 +46,6 @@ struct stage_config
   int fps = 0;
   std::string slate_video_es;
   std::string slate_audio_es;
-  bool any_copy_output = false;
   // The mode controller's hysteresis windows. The stage does not decide WHEN to
   // switch, so it does not use them; they ride here so the whole session policy
   // is configured in one place (see max_gap_ms for the one the stage applies).

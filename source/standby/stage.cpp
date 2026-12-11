@@ -630,10 +630,14 @@ auto stage::attach_switches() -> bool
 
   switch_config video;
   video.audio = false;
-  // A copy destination joins the live stream at whatever frame it gets: a
-  // mid-GOP join is a frozen picture until the next IDR. A session where every
-  // output transcodes does not care, so it flips at once.
-  video.wait_for_keyframe = m_cfg.any_copy_output;
+  // Always flip on a live keyframe: the AU it opens carries the sequence
+  // header. The shared decoder's parser (a transcode output reads the same ES
+  // ring) otherwise keeps the slate's header and mis-parses live AUs until the
+  // encoder's next keyframe -- observed as a freeze that never recovers. A copy
+  // destination needs the keyframe for the same reason (a mid-GOP join is a
+  // frozen picture). The switch deadline still guards a source that never sends
+  // one.
+  video.wait_for_keyframe = true;
   video.gate = m_gate;
   video.live_caps = m_video_caps;
   video.slate_caps = m_video_caps;

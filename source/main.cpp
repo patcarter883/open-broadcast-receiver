@@ -819,13 +819,6 @@ auto main(int argc, char** argv) -> int
         scfg.slate_video_es = assets->video_path;
         scfg.slate_audio_es = assets->audio_path;
       }
-      // A mid-GOP join only matters to a destination that copies the stream;
-      // only then does the stage's video switch wait for a keyframe.
-      scfg.any_copy_output = std::any_of(
-          cfg.outputs.begin(),
-          cfg.outputs.end(),
-          [](const output_config& out) -> bool
-          { return out.transcode.target == transcode_target::none; });
       scfg.live_gap_ms = cfg.standby.live_gap_ms;
       scfg.live_hold_ms = cfg.standby.live_hold_ms;
       scfg.max_gap_ms = cfg.standby.max_gap_ms;

@@ -11,7 +11,8 @@
 //      re-stamper, follower side);
 //   3. starving the input and asking for the slate keeps the timeline going --
 //      the loop continues the published PTS instead of restarting at zero;
-//   4. switching back to live with any_copy_output=true lands on a keyframe;
+//   4. switching back to live lands on a keyframe, whether or not a destination
+//      copies the stream (the shared decoder needs the sequence header too);
 //   5. rebuild() under a running stage keeps the timeline monotonic and counts
 //      itself.
 //
@@ -438,7 +439,6 @@ auto main() -> int
   cfg.fps = k_fps;
   cfg.slate_video_es = slate->video_path;
   cfg.slate_audio_es = slate->audio_path;
-  cfg.any_copy_output = true;  // a copy destination: the video switch gates
   cfg.live_gap_ms = 200;
   cfg.live_hold_ms = 1000;
   cfg.max_gap_ms = 4000;
@@ -496,7 +496,7 @@ auto main() -> int
                      last_slate_pts / 1'000'000,
                      first_live.meta.pts_ns / 1'000'000));
   expect(first_live.meta.keyframe,
-         "with any_copy_output the switch lands on a keyframe");
+         "the switch always lands on a keyframe (transcode or copy)");
 
   // ---- 1b. a contiguous live run: monotonic, gapless-ish ------------------
   const std::size_t before_live = sink.video_count();
@@ -642,7 +642,6 @@ auto main() -> int
     standby::stage_config plain_cfg = cfg;
     plain_cfg.slate_video_es.clear();
     plain_cfg.slate_audio_es.clear();
-    plain_cfg.any_copy_output = false;
     standby::stage plain {[](const std::string& line) {
       std::fprintf(stderr, "%s\n", line.c_str());
     }};
