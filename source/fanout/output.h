@@ -288,6 +288,11 @@ private:
   // Push every audio AU the audio es_ring currently holds into `asrc`. Returns
   // false when the appsrc rejected a buffer (pipeline flushing).
   auto feed_es_audio() -> bool;
+  // Push whatever audio the branch has (es_ring AUs in standby, else raw ts_ring
+  // chunks). No-op when no audio branch is attached. Called from the feed loop
+  // and again during the video backpressure wait, so a muxer holding video for
+  // the audio stream cannot deadlock the feed.
+  auto pump_audio() -> bool;
   // ES mode: link acaps to the muxer's audio pad, without a demux pad to wait
   // on. The audio es_ring is what says audio exists, so this runs at build time
   // (the ts path defers it to tsdemux's pad-added, where the TS is the evidence).

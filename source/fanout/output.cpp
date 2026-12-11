@@ -529,7 +529,7 @@ auto output_template(output_proto proto,
   // audio branch dies silently, the muxer stays capless on its audio pad and
   // never emits, so the sink never prerolls and the publish looks frozen.
   constexpr std::string_view k_audio_appsrc =
-      "appsrc name=asrc is-live=true do-timestamp=true format=time "
+      "appsrc name=asrc is-live=true do-timestamp=false format=time "
       "block=false max-bytes=4194304 caps=video/mpegts,systemstream=true ";
 
   // An hls template is a segmenter pointed at a directory. With no directory
@@ -676,7 +676,7 @@ auto output_template(output_proto proto,
   // states the format rather than converting it: a stream that does not satisfy
   // it fails to negotiate instead of silently changing profile. Placed after the
   // scaler so the scaler's own output is constrained by it too.
-  constexpr std::string_view k_raw_nv12 = "video/x-raw,format=NV12 ! ";
+  constexpr std::string_view k_raw_prefix = "video/x-raw,";
 
   // An output size is applied to the RAW frames BEFORE the encoder, so the
   // destination receives the size it was promised rather than the ingest size.
@@ -699,13 +699,19 @@ auto output_template(output_proto proto,
   //
   // The size is applied to frames on their way INTO the encoder, so a destination
   // receives the size it was promised rather than the ingest size.
+  // gst_parse_launch cannot carry two adjacent `video/x-raw,...` capsfilters --
+  // it reads the bare second one as an element named "video" -- so the scaler
+  // size and the format pin must be ONE filter, not the two they would each
+  // emit.
   std::string scale;
+  std::string size;
   if (transcode.scale_width > 0 && transcode.scale_height > 0) {
-    scale = std::format("vapostproc "
-                        "! video/x-raw,width={},height={} ! ",
-                        transcode.scale_width,
-                        transcode.scale_height);
+    scale = "vapostproc ! ";
+    size = std::format("width={},height={},", transcode.scale_width,
+                       transcode.scale_height);
   }
+  const std::string k_raw_nv12 =
+      std::format("{}{}format=NV12 ! ", k_raw_prefix, size);
 
   switch (proto) {
     case output_proto::rtmp:
@@ -2068,6 +2074,16 @@ auto output::feed_transcode(bool& video_caps_set) -> bool
     m_feed.since = std::chrono::steady_clock::now();
   }
 
+  // Audio must keep flowing while the video appsrc is at its cap. The muxer
+  // (splitmuxsink/flvmux) holds video until every stream reaches the fragment
+  // boundary, so a stalled audio branch pins video, which fills this appsrc and
+  // blocks the feed below -- and if that block also stopped audio, the muxer
+  // could never be unblocked: a deadlock. Pumping audio first and again inside
+  // the wait keeps the stream the muxer is waiting on moving.
+  if (!pump_audio()) {
+    return false;
+  }
+
   if (level >= cap)
   {
     // Backpressure, not a fixed pause: wait for a buffer to leave the appsrc
@@ -2087,41 +2103,12 @@ auto output::feed_transcode(bool& video_caps_set) -> bool
     }
   }
 
-  // Audio first: the audio source is what proves an audio stream exists, so the
-  // muxer's audio pad is linked as early as possible. A source with no audio
-  // simply never links one. In ES mode the AUs come from the audio es_ring
-  // rather than from the ts_ring this output would otherwise demux itself.
-  if (m_audio_appsrc != nullptr
-      && !m_audio_dropped.load(std::memory_order_acquire)) {
-    if (m_es_audio_consumer >= 0) {
-      if (!feed_es_audio()) {
-        return false;
-      }
-    } else {
-      std::vector<uint8_t> abuf(k_read_chunk);
-      for (;;) {
-        const std::size_t agot = m_ring.read(
-            m_consumer, abuf.data(), abuf.size(), std::chrono::milliseconds(0));
-        if (agot == 0) {
-          break;
-        }
-        GstBuffer* gbuf = gst_buffer_new_allocate(nullptr, agot, nullptr);
-        gst_buffer_fill(gbuf, 0, abuf.data(), agot);
-        if (gst_app_src_push_buffer(GST_APP_SRC(m_audio_appsrc), gbuf)
-            != GST_FLOW_OK)
-        {
-          break;
-        }
-        m_bytes_pushed.fetch_add(agot, std::memory_order_relaxed);
-      }
-    }
-  }
-
   frame_ring::frame_meta vmeta;
   const auto read_started = std::chrono::steady_clock::now();
   const std::size_t vgot =
       m_frames->read(m_frame_consumer, vmeta, m_frame_buf.data(),
                      m_frame_buf.size(), k_read_timeout);
+
   m_feed.read_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - read_started)
                         .count();
@@ -2158,6 +2145,35 @@ auto output::feed_transcode(bool& video_caps_set) -> bool
 
   report_feed();
   return !m_stopping.load(std::memory_order_acquire);
+}
+
+// Push whatever audio the branch currently has: AUs from the audio es_ring in
+// standby mode, or raw TS chunks from the ts_ring otherwise (the branch
+// re-demuxes them itself). No-op when the branch was never attached.
+auto output::pump_audio() -> bool
+{
+  if (m_audio_appsrc == nullptr
+      || m_audio_dropped.load(std::memory_order_acquire)) {
+    return true;
+  }
+  if (m_es_audio_consumer >= 0) {
+    return feed_es_audio();
+  }
+  std::vector<uint8_t> abuf(k_read_chunk);
+  for (;;) {
+    const std::size_t agot = m_ring.read(
+        m_consumer, abuf.data(), abuf.size(), std::chrono::milliseconds(0));
+    if (agot == 0) {
+      return true;
+    }
+    GstBuffer* gbuf = gst_buffer_new_allocate(nullptr, agot, nullptr);
+    gst_buffer_fill(gbuf, 0, abuf.data(), agot);
+    if (gst_app_src_push_buffer(GST_APP_SRC(m_audio_appsrc), gbuf)
+        != GST_FLOW_OK) {
+      return true;  // flushing: the attempt's teardown handles it
+    }
+    m_bytes_pushed.fetch_add(agot, std::memory_order_relaxed);
+  }
 }
 
 // Push every audio AU the audio es_ring currently holds. Audio has no keyframe
@@ -2373,6 +2389,11 @@ auto output::wait_appsrc_drain(guint64 cap) -> bool
         return false;
     }
     m_feed_cv.wait_for(lock, std::chrono::milliseconds(50));
+    // Keep audio flowing while we hold for video to drain: the muxer may be
+    // waiting on the audio stream to close a fragment before it releases video.
+    lock.unlock();
+    pump_audio();
+    lock.lock();
   }
   return !m_stopping.load(std::memory_order_acquire);
 }
