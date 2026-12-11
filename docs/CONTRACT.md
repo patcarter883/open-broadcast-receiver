@@ -197,8 +197,11 @@ URL ⇒ 400 `bad_url` naming `outputs[i].url`.
 `hls` (schema_version 6) is the **segmented** destination: the receiver cuts the transport stream into 2 s
 MPEG-TS segments and `PUT`s each one to the ingest URL. Its `url` is the complete ingest base URL, absolute and
 `https` — host, path (`/http_upload_hls`) and **all query parameters**, which carry the ingest's own auth. The
-per-segment request is `url` + `&`/`?` + `file=<segment-name>`; the receiver neither adds nor rewrites a
-parameter. No credentials are accepted in the URL's userinfo (400 `bad_url`): they belong in that query.
+per-segment request names the segment in the ingest URL's `file=` parameter: if the base URL already carries a
+`file=` parameter (YouTube Studio hands it out that way, ending in `&file=`), the receiver replaces that
+parameter's value with the segment name rather than appending a second one; otherwise it appends `file=<segment-name>`
+(the `url` + `&`/`?` + `file=<segment-name>` form). Every other parameter is passed through untouched. No
+credentials are accepted in the URL's userinfo (400 `bad_url`): they belong in that query.
 `key_or_streamid` is unused. Copy mode carries H.264 **and H.265** (the point of the type — HLS is YouTube's only
 HEVC path); an `av1` source with no `transcode` block is refused as 400 `bad_combination` on `source.codec`, and
 an `av1` transcode target is refused as 400 `bad_combination` on `outputs[i].transcode.codec`. Copy `h265` →

@@ -238,6 +238,37 @@ auto main() -> int
     server.reject_next.store(0);
   }
 
+  // The YouTube Studio URL shape: the ingest base URL already carries an empty
+  // `file=` parameter (...&copy=...&file=), so the per-segment upload must fill
+  // that parameter in, not append a second one. A duplicated `&file=` leaves an
+  // empty value first, which Google accepts (2xx) but never plays.
+  {
+    server.clear();
+    std::atomic<uint64_t> bytes4 {0};
+    std::atomic<uint64_t> frames4 {0};
+    const std::filesystem::path yt = spool / "youtube";
+    std::filesystem::create_directories(yt, ec);
+    const std::string yt_url = "http://127.0.0.1:"
+        + std::to_string(server.port)
+        + "/http_upload_hls?cid=abc&copy=1&file=";
+    hls_uploader u(yt_url,
+                   yt.string(),
+                   &bytes4,
+                   &frames4,
+                   []() -> void {},
+                   [](const std::string&) -> void {},
+                   fast_timing());
+    write_segment(yt, "00000.ts", "yt-zero");
+    write_segment(yt, "00001.ts", "yt-one");
+    u.poll_once();
+    std::vector<recorded> yg = server.snapshot();
+    expect(yg.size() == 1, "one segment PUT against the YouTube-style URL");
+    expect(yg[0].target == "/http_upload_hls?cid=abc&copy=1&file=00000.ts",
+           "the empty file= parameter is filled, not duplicated");
+    expect(yg[0].target.find("file=&file=") == std::string::npos,
+           "no duplicate empty file= parameter is emitted");
+  }
+
   // The clean shutdown path: a started uploader stops without publishing
   // anything it was not given.
   {

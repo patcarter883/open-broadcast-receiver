@@ -193,8 +193,35 @@ auto hls_uploader::request_target(const std::string& segment_name) const
   -> std::string
 {
   std::string target = m_target.empty() ? std::string {"/"} : m_target;
+
+  // YouTube Studio's HLS ingest URL is handed out with an empty `file=`
+  // parameter already present (.../http_upload_hls?...&copy=...&file=), and the
+  // per-segment upload is meant to fill that parameter in. Appending a second
+  // `&file=` leaves the value after an empty one, so Google reads the empty
+  // first and the segment lands under no name: the PUT returns 2xx but nothing
+  // ever plays. Replace the value of an existing `file=` parameter instead; only
+  // when there is none is one appended. Only a query parameter is matched, and
+  // only at the start of the query or after an `&`, so a path or another
+  // parameter's value that merely contains "file=" is untouched.
+  static constexpr std::string_view k_key = "file=";
+  std::size_t key = std::string::npos;
+  if (std::size_t q = target.find('?'); q != std::string::npos) {
+    key = target.find(k_key, q);
+    while (key != std::string::npos && key != q + 1 && target[key - 1] != '&') {
+      key = target.find(k_key, key + k_key.size());
+    }
+  }
+  if (key != std::string::npos) {
+    const std::size_t value_begin = key + k_key.size();
+    const std::size_t value_end = target.find('&', value_begin);
+    target.replace(value_begin,
+                   value_end == std::string::npos ? std::string::npos
+                                                   : value_end - value_begin,
+                   segment_name);
+    return target;
+  }
   target.push_back(target.find('?') == std::string::npos ? '?' : '&');
-  target += "file=";
+  target += k_key;
   target += segment_name;
   return target;
 }
