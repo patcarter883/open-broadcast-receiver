@@ -445,7 +445,7 @@ auto main() -> int
 
     const std::string esd_av1 =
         decoder_es_template(codec::av1, "av1parse", "av1dec");
-    expect(has(esd_av1, "caps=video/av1"), "es av1 decoder declares video/av1");
+    expect(has(esd_av1, "caps=video/x-av1"), "es av1 decoder declares video/x-av1");
   }
 
   // Transit-buffer watchdog phases (output::wait_appsrc_drain). A connect

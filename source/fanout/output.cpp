@@ -443,7 +443,7 @@ constexpr auto es_chain_for(codec c) -> es_video_chain
       // av1parse has no config-interval property. AV1 over flv is refused at
       // /start (validate_transcode_targets), so the rtmp/rtmps entry below is
       // unreachable and only the TS carriers use this row.
-      return {"av1parse", "video/av1", "video/av1", "flvmux", false};
+      return {"av1parse", "video/x-av1", "video/x-av1", "flvmux", false};
     case codec::h264:
     default:
       return {"h264parse", "video/x-h264",

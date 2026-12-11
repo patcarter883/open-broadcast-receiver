@@ -397,7 +397,7 @@ auto decoder_es_template(codec in_codec,
       media = "video/x-h265";
       break;
     case codec::av1:
-      media = "video/av1";
+      media = "video/x-av1";
       break;
     case codec::h264:
     default:
