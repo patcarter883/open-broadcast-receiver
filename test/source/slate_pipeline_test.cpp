@@ -108,9 +108,9 @@ auto test_plan() -> void
          "geometry is the session geometry (caps equality downstream)");
   expect(v.find("framerate=30/1") != std::string::npos, "framerate");
   expect(v.find("format=I420") != std::string::npos, "generated as I420");
-  expect(v.find("video/x-raw,format=NV12") != std::string::npos,
-         "NV12 before the encoder (the slate's encoder chain states its sink "
-         "format rather than negotiating it)");
+  expect(v.find("video/x-raw,format=I420") != std::string::npos,
+         "I420 before the encoder: the slate's encoder chain states the one "
+         "sink format every software slate encoder takes (SVT-AV1 rejects NV12)");
   expect(v.find("gdkpixbufoverlay location=\"/usr/share/open-broadcast/logo.png\" offset-x=40 offset-y=40")
              != std::string::npos,
          "logo overlay at the configured inset");
@@ -200,6 +200,10 @@ auto test_plan() -> void
     expect(plan->video_pipeline.find("av1parse") != std::string::npos, "av1 parser");
     expect(plan->video_pipeline.find("keyframe-max-dist=1") != std::string::npos,
            "av1 slate is all-intra too (aom spells it keyframe-max-dist)");
+    expect(plan->video_pipeline.find("videotestsrc pattern=black num-buffers=1 ")
+               != std::string::npos,
+           "av1 renders one frame: SVT-AV1 cannot fit 60 intra frames of 1080p "
+           "inside the render deadline on a session-sized container");
     // av1parse has no config-interval; asking for one would fail the parse.
     expect(plan->video_pipeline.find("config-interval") == std::string::npos,
            "av1 does not ask for config-interval");

@@ -503,6 +503,11 @@ auto control_server::build_status_json() const -> std::string
       sid = m_ctx.state.session_id;
     }
     out["state"] = last_err.empty() ? "stopped" : "error";
+    // The machine answer must exist in BOTH branches: an encoder holding a
+    // session re-posts /start only on is_running=false, and a stopped receiver
+    // that omits the field looks like an unanswerable status, so a receiver
+    // restarted under a still-held session could never be reconfigured.
+    out["is_running"] = false;
     out["session_id"] = sid.empty() ? json(nullptr) : json(sid);
     out["outputs"] = json::array();
     out["last_bus_error"] = last_err.empty() ? json(nullptr) : json(last_err);

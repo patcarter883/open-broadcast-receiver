@@ -509,6 +509,15 @@ auto plan_slate(const slate_request& req,
   // AV1 slate outright. x264enc/x265enc take I420 natively, so one stated
   // format serves all three. (NV12 was a VA-encoder requirement; the VA
   // elements left this list when the slate became CPU-only.)
+  //
+  // One frame for AV1, two seconds for x264/x265. The looper replays access
+  // units paced to the frame clock, so a single-AU file is a complete slate:
+  // every AU is a keyframe and the AV1 sequence header rides in-band with it.
+  // SVT-AV1 costs ~4 s for 60 intra frames of 1080p on a 2-CPU session
+  // container, which overruns the render deadline while the same container is
+  // already carrying live media; x264enc renders those 60 frames in 0.34 s,
+  // so its proven path is left alone.
+  const int video_buffers = cod == slate_codec::av1 ? 1 : 2 * req.fps;
   plan.video_pipeline = std::format(
       "videotestsrc pattern=black num-buffers={} ! "
       "video/x-raw,width={},height={},framerate={}/1,format=I420 ! "
@@ -517,7 +526,7 @@ auto plan_slate(const slate_request& req,
       "valignment=bottom ! "
       "videoconvert ! video/x-raw,format=I420 ! "
       "{} ! {} ! {} ! filesink location=\"{}\"",
-      2 * req.fps, req.width, req.height, req.fps, overlays,
+      video_buffers, req.width, req.height, req.fps, overlays,
       escape_pipeline_value(req.text),
       encoder_fragment(plan.encoder, req.bitrate_kbps),
       parser_props, slate_parse_caps(cod),
