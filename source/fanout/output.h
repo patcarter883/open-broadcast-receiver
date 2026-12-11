@@ -313,6 +313,11 @@ private:
   // muxer's audio pad for it. Called from demux_pad_added(), i.e. only when the
   // TS actually carries an audio stream.
   auto attach_audio_branch(GstPad* demux_pad) -> void;
+  // Links the source TS's video pad to `vq`. A re-describing source announces a
+  // replacement video pad (an encoder restart changes its PIDs); the stale pad
+  // the branch holds is unlinked and sunk first, so the live pad takes over.
+  // Returns true when `pad` is now the branch's video source.
+  auto attach_video_branch(GstPad* demux_pad) -> bool;
   // Sinks a demux src pad the output does not consume into the drop funnel, so
   // it cannot fail the pipeline with not-linked.
   auto sink_into_drop(GstPad* pad) -> void;
@@ -433,6 +438,11 @@ private:
   std::mutex m_audio_mutex;
   GstPad* m_audio_demux_pad = nullptr;  // demux audio pad -> aq (owned ref)
   GstPad* m_audio_mux_pad = nullptr;    // acaps src -> mux audio (owned ref)
+  // Guards the video branch's pad. A re-describing source announces a new video
+  // pad from tsdemux's streaming thread while the worker may be tearing the
+  // pipeline down, so the retire-and-relink runs under this lock.
+  std::mutex m_video_mutex;
+  GstPad* m_video_demux_pad = nullptr;  // demux video pad -> vq (owned ref)
   std::atomic<int64_t> m_running_since_ms {0};  // steady ms; 0 = not running
 
   // Transcode feed accounting, reported once every k_feed_stats_period. It

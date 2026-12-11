@@ -1108,6 +1108,21 @@ auto decoder::publish_sample(GstSample* sample) -> void
       : frame_ring::k_flag_keyframe;
   meta.format = static_cast<std::int32_t>(GST_VIDEO_INFO_FORMAT(&info));
   meta.stride = static_cast<std::int32_t>(GST_VIDEO_INFO_PLANE_STRIDE(&info, 0));
+  // The full frame description travels with the pixels: a transcode output
+  // cannot reconstruct it from the byte count, and everything below width/stride
+  // decides whether the encoder's rate control and colour conversion match the
+  // ingest. Width/height come from the video info, not the stride: a padded
+  // stride would otherwise be reported as the picture width.
+  meta.width = static_cast<std::int32_t>(GST_VIDEO_INFO_WIDTH(&info));
+  meta.height = static_cast<std::int32_t>(GST_VIDEO_INFO_HEIGHT(&info));
+  meta.fps_n = static_cast<std::int32_t>(GST_VIDEO_INFO_FPS_N(&info));
+  meta.fps_d = static_cast<std::int32_t>(GST_VIDEO_INFO_FPS_D(&info));
+  const GstVideoColorimetry& ci = info.colorimetry;
+  meta.color_matrix = static_cast<std::int32_t>(ci.matrix);
+  meta.color_transfer = static_cast<std::int32_t>(ci.transfer);
+  meta.color_primaries = static_cast<std::int32_t>(ci.primaries);
+  meta.color_range = static_cast<std::int32_t>(ci.range);
+  meta.chroma_site = static_cast<std::int32_t>(info.chroma_site);
 
   GstMapInfo map;
   if (!gst_buffer_map(buf, &map, GST_MAP_READ)) {

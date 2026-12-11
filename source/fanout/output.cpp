@@ -1299,9 +1299,12 @@ auto output::demux_pad_added(GstElement* demux,
     const bool takes_video = out->m_cfg.type == output_proto::hls
         || chain.parser == std::string_view {"h264parse"};
     // The copy path carries the video ES itself, so this pad has to reach its
-    // parser whichever position the demuxer exposed it in.
+    // parser whichever position the demuxer exposed it in. A re-describing
+    // source (an encoder restart changes its PIDs, so tsdemux announces a
+    // replacement video pad) is handled by attach_video_branch, which retires
+    // the stale pad the branch was holding instead of refusing the live one.
     if (takes_video && media == chain.appsrc_caps
-        && out->link_pad_to(pad, "vq", "sink")) {
+        && out->attach_video_branch(pad)) {
       return;
     }
     // A video ES this branch cannot carry (FLV refuses everything but H.264;
@@ -1351,6 +1354,13 @@ auto output::destroy_pipeline() -> void
     if (m_audio_mux_pad != nullptr) {
       gst_object_unref(m_audio_mux_pad);
       m_audio_mux_pad = nullptr;
+    }
+  }
+  {
+    std::lock_guard<std::mutex> guard(m_video_mutex);
+    if (m_video_demux_pad != nullptr) {
+      gst_object_unref(m_video_demux_pad);
+      m_video_demux_pad = nullptr;
     }
   }
   if (m_bus != nullptr) {
@@ -1811,6 +1821,61 @@ auto output::run_once() -> bool
   return true;  // stopping
 }
 
+// A copy output's video branch (vq -> parser -> mux.video) takes exactly one
+// demux pad. A re-describing source -- an encoder restart changes its PIDs, so
+// tsdemux announces a second video pad mid-session -- would otherwise leave the
+// branch holding the dead pad: the new pad is refused ("already carries another
+// demux pad"), video never reaches the parser, and the parser EOSes with "No
+// valid frames" long after the feed is live again. So the newest video pad wins:
+// the stale pad is unlinked and sunk, then the live pad is linked in its place.
+auto output::attach_video_branch(GstPad* demux_pad) -> bool
+{
+  std::lock_guard<std::mutex> guard(m_video_mutex);
+  GstElement* vq = gst_bin_get_by_name(GST_BIN(m_pipeline), "vq");
+  if (vq == nullptr) {
+    return false;
+  }
+  GstPad* vq_sink = gst_element_get_static_pad(vq, "sink");
+  if (vq_sink == nullptr) {
+    gst_object_unref(vq);
+    return false;
+  }
+  const bool same_pad = m_video_demux_pad == demux_pad;
+  if (!same_pad && gst_pad_is_linked(vq_sink)) {
+    bool holds_ours = false;
+    if (m_video_demux_pad != nullptr) {
+      GstPad* peer = gst_pad_get_peer(m_video_demux_pad);
+      holds_ours = peer == vq_sink;
+      if (peer != nullptr) {
+        gst_object_unref(peer);
+      }
+    }
+    if (!holds_ours) {
+      // vq is held by a pad this branch does not own; leave it alone.
+      gst_object_unref(vq_sink);
+      gst_object_unref(vq);
+      return false;
+    }
+    gst_pad_unlink(m_video_demux_pad, vq_sink);
+    sink_into_drop(m_video_demux_pad);
+    log(std::format("video source re-described; retired demux pad {}\n",
+                    GST_PAD_NAME(m_video_demux_pad) != nullptr
+                        ? GST_PAD_NAME(m_video_demux_pad)
+                        : "?"));
+  }
+  const bool linked =
+      same_pad || gst_pad_link(demux_pad, vq_sink) == GST_PAD_LINK_OK;
+  if (linked) {
+    if (m_video_demux_pad != nullptr) {
+      gst_object_unref(m_video_demux_pad);
+    }
+    m_video_demux_pad = GST_PAD(gst_object_ref(demux_pad));
+  }
+  gst_object_unref(vq_sink);
+  gst_object_unref(vq);
+  return linked;
+}
+
 // flvmux emits nothing until its audio pad carries data, so an audio pad it was
 // given but never receives data on holds the sink in PAUSED with no error
 // anywhere. The muxer's audio pad is therefore requested HERE, from the demux's
@@ -1820,13 +1885,44 @@ auto output::run_once() -> bool
 auto output::attach_audio_branch(GstPad* demux_pad) -> void
 {
   std::lock_guard<std::mutex> guard(m_audio_mutex);
-  if (m_audio_dropped.load(std::memory_order_acquire)
-      || m_audio_linked.exchange(true)) {
-    // One muxer audio pad per output: a second audio ES, or one arriving after
-    // the branch was retired, has nowhere to go.
+  if (m_audio_dropped.load(std::memory_order_acquire)) {
     sink_into_drop(demux_pad);
     return;
   }
+  if (m_audio_linked.load(std::memory_order_acquire)) {
+    // The branch is live. A re-describing source (an encoder restart changes its
+    // PIDs, so tsdemux announces a replacement audio pad) hands the aq sink over
+    // to the new pad: the old pad is unlinked and sunk, and the branch to the
+    // muxer is untouched. A duplicate of the pad already feeding aq is dropped.
+    GstElement* aq = gst_bin_get_by_name(GST_BIN(m_pipeline), "aq");
+    GstPad* aq_sink = aq != nullptr ? gst_element_get_static_pad(aq, "sink")
+                                    : nullptr;
+    bool ours = false;
+    if (aq_sink != nullptr && m_audio_demux_pad != nullptr) {
+      GstPad* peer = gst_pad_get_peer(m_audio_demux_pad);
+      ours = peer == aq_sink;
+      if (peer != nullptr) { gst_object_unref(peer); }
+    }
+    if (ours && m_audio_demux_pad != demux_pad) {
+      gst_pad_unlink(m_audio_demux_pad, aq_sink);
+      sink_into_drop(m_audio_demux_pad);
+      if (gst_pad_link(demux_pad, aq_sink) == GST_PAD_LINK_OK) {
+        gst_object_unref(m_audio_demux_pad);
+        m_audio_demux_pad = GST_PAD(gst_object_ref(demux_pad));
+        log(std::format("audio source re-described; retired demux pad {}\n",
+                        GST_PAD_NAME(demux_pad) != nullptr ? GST_PAD_NAME(demux_pad)
+                                                           : "?"));
+      } else {
+        sink_into_drop(demux_pad);
+      }
+    } else {
+      sink_into_drop(demux_pad);
+    }
+    if (aq_sink != nullptr) { gst_object_unref(aq_sink); }
+    if (aq != nullptr) { gst_object_unref(aq); }
+    return;
+  }
+  m_audio_linked.store(true, std::memory_order_release);
 
   GstElement* aq = gst_bin_get_by_name(GST_BIN(m_pipeline), "aq");
   GstElement* acaps = gst_bin_get_by_name(GST_BIN(m_pipeline), "acaps");
@@ -2492,21 +2588,66 @@ auto output::log_muxer_input() -> void
 auto output::set_video_caps(std::size_t frame_bytes,
                             const frame_ring::frame_meta& meta) -> void
 {
-  // Raw NV12 from the decode stage. The frame ring carries format + stride,
-  // not dimensions: width follows the line stride and height is derived from
-  // the NV12 plane layout (bytes = w*h*3/2). The encoder needs fixed
-  // width/height, so they are reconstructed here.
-  const int width = meta.stride > 0 ? meta.stride : 0;
-  const int height =
-      (meta.stride > 0)
-      ? static_cast<int>((static_cast<std::uint64_t>(frame_bytes) * 2U)
-                         / (3U * static_cast<std::uint64_t>(meta.stride)))
-      : 0;
+  // Raw NV12 from the decode stage, described in full by the ring. The decoder
+  // measures width/height/frame-rate/colour from the decoded frames; this just
+  // restates them to the encoder. Omitting the frame rate was the chunky-stream
+  // bug: without it the encoder's CBR budget divides by its own default fps and
+  // overshoots the target (measured ~2.25x at 60 fps), and the published stream
+  // declares framerate 0/1 so no player can pace it.
+  //
+  // Fall back to the old stride/byte-count reconstruction only for a producer
+  // that states no size at all (a unit harness). Real decode always fills them.
+  int width = meta.width;
+  int height = meta.height;
+  if (width <= 0 || height <= 0)
+  {
+    width = meta.stride > 0 ? meta.stride : 0;
+    height = (meta.stride > 0)
+                 ? static_cast<int>(
+                       (static_cast<std::uint64_t>(frame_bytes) * 2U)
+                       / (3U * static_cast<std::uint64_t>(meta.stride)))
+                 : 0;
+  }
   GstCaps* caps = gst_caps_new_simple("video/x-raw",
                                       "format", G_TYPE_STRING, "NV12",
                                       "width", G_TYPE_INT, width,
                                       "height", G_TYPE_INT, height,
                                       nullptr);
+  // State the frame rate the stream actually carries. Without it the encoder
+  // rate-controls against a default and the muxer publishes framerate 0/1.
+  if (meta.fps_n > 0 && meta.fps_d > 0)
+  {
+    gst_caps_set_simple(caps, "framerate", GST_TYPE_FRACTION,
+                        static_cast<gint>(meta.fps_n),
+                        static_cast<gint>(meta.fps_d), nullptr);
+  }
+  // Colorimetry is stated only when the decoder saw it: -1 is "unknown", and
+  // inventing a value is how a bt709 ingest was published as bt601.
+  if (meta.color_matrix >= 0 && meta.color_transfer >= 0
+      && meta.color_primaries >= 0 && meta.color_range >= 0)
+  {
+    GstVideoColorimetry ci {};
+    ci.matrix = static_cast<GstVideoColorMatrix>(meta.color_matrix);
+    ci.transfer = static_cast<GstVideoTransferFunction>(meta.color_transfer);
+    ci.primaries = static_cast<GstVideoColorPrimaries>(meta.color_primaries);
+    ci.range = static_cast<GstVideoColorRange>(meta.color_range);
+    gchar* text = gst_video_colorimetry_to_string(&ci);
+    if (text != nullptr && text[0] != '\0')
+    {
+      gst_caps_set_simple(caps, "colorimetry", G_TYPE_STRING, text, nullptr);
+    }
+    g_free(text);
+  }
+  if (meta.chroma_site >= 0)
+  {
+    gchar* site = gst_video_chroma_site_to_string(
+        static_cast<GstVideoChromaSite>(meta.chroma_site));
+    if (site != nullptr && site[0] != '\0')
+    {
+      gst_caps_set_simple(caps, "chroma-site", G_TYPE_STRING, site, nullptr);
+    }
+    g_free(site);
+  }
   gst_app_src_set_caps(GST_APP_SRC(m_appsrc), caps);
   gst_caps_unref(caps);
 

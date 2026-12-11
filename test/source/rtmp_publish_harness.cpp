@@ -1518,6 +1518,12 @@ auto main(int argc, char** argv) -> int
           : 0U;
       meta.format = static_cast<std::int32_t>(GST_VIDEO_FORMAT_NV12);
       meta.stride = opts.width;
+      // A real decoder states the whole frame; the harness has to as well, or
+      // it exercises the set_video_caps fallback instead of the live path.
+      meta.width = opts.width;
+      meta.height = opts.height;
+      meta.fps_n = opts.fps;
+      meta.fps_d = 1;
       if (!frame_ring_instance.write(meta, frame.data(), frame.size())) {
         break;
       }
