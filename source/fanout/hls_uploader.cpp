@@ -17,6 +17,13 @@
 
 #include "httplib.h"
 
+// An hls output PUTs to an https ingest, so the TLS build flag is not
+// optional here: without it httplib throws the moment it dials one and the
+// session dies on its output thread. Catch the misconfiguration at build time.
+#if !defined(CPPHTTPLIB_OPENSSL_SUPPORT)
+#error "hls_uploader.cpp needs CPPHTTPLIB_OPENSSL_SUPPORT: build with OpenSSL (libssl-dev) so https ingests can be dialled"
+#endif
+
 namespace
 {
 namespace fs = std::filesystem;

@@ -29,16 +29,16 @@ find_package(Threads REQUIRED)
 # and building one half of the tree with OpenSSL and the other without would be
 # the same classes defined two ways inside one binary.
 #
-# OpenSSL is optional: without it every plain-http path still builds and an
-# https destination fails at the upload with "'https' scheme is not supported".
-find_package(OpenSSL)
+# OpenSSL is REQUIRED: an `hls` output PUTs to an https ingest (YouTube's only
+# HEVC path), and a build without TLS ships a receiver that dies the moment it
+# dials one ("cannot dial the ingest"). A missing dev package must break the
+# build here, not at the ingest on a live session.
+find_package(OpenSSL REQUIRED)
 add_library(httplib_tls INTERFACE)
 target_include_directories(httplib_tls INTERFACE
   ${CMAKE_CURRENT_LIST_DIR}/external)
-if(OpenSSL_FOUND)
-  target_compile_definitions(httplib_tls INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
-  target_link_libraries(httplib_tls INTERFACE OpenSSL::SSL OpenSSL::Crypto)
-endif()
+target_compile_definitions(httplib_tls INTERFACE CPPHTTPLIB_OPENSSL_SUPPORT)
+target_link_libraries(httplib_tls INTERFACE OpenSSL::SSL OpenSSL::Crypto)
 
 if(OBR_TESTS_ONLY)
   add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/lib)

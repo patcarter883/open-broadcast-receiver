@@ -23,6 +23,7 @@ FROM ${BASE_IMAGE} AS build
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y \
     build-essential cmake meson ninja-build pkg-config git \
     libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev nlohmann-json3-dev \
+    libssl-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 COPY . .
