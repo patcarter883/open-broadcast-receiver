@@ -179,8 +179,9 @@ auto test_plan() -> void
     expect(plan.has_value(), "h265 plan builds");
     expect(plan->encoder == "x265enc",
            "h265 is software too, even when vah265enc is present");
-    expect(plan->video_pipeline.find("x265enc pass=qual") != std::string::npos,
-           "h265 encoder");
+    expect(plan->video_pipeline.find("x265enc qp=14 speed-preset=fast key-int-max=1")
+               != std::string::npos,
+           "h265 encoder at constant quality via qp, not the x264-only pass/quantizer");
     expect(plan->video_pipeline.find("vah265enc") == std::string::npos,
            "no VA encoder reaches the h265 slate pipeline");
     expect(plan->video_pipeline.find("h265parse config-interval=-1") != std::string::npos,
