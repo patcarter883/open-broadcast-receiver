@@ -46,12 +46,12 @@
 //                         pad is announced, so the muxer's audio pad is never
 //                         requested and video alone publishes.
 //   reconnect             transcode-video-only plus a deliberate publisher drop.
-//                         Once the publish and the measured-link ramp are proven,
-//                         the sink is restarted so the publish is severed and the
+//                         Once the publish at the declared rate is proven, the
+//                         sink is restarted so the publish is severed and the
 //                         destination is briefly unreachable. The output must
-//                         rebuild at the connect bootstrap rate (not the measured
+//                         rebuild at the connect bootstrap rate (not the declared
 //                         target), republish within the connect window, and ramp
-//                         back to the measured target once the new publish is
+//                         back to the declared target once the new publish is
 //                         confirmed.
 //
 // Exit status 0 = observed behaviour matched the mode's expectation, 1 = it did
@@ -130,10 +130,9 @@ struct options
   int height = 360;
   int bitrate_kbps = 2000;
   int gop = 30;
-  // reconnect mode: the link measurement the controller reports once the publish
-  // is established (the encoder must be at the derived target before the drop),
-  // and the command that drops the publisher (e.g. `docker restart <sink>`).
-  int measured_kbps = 6000;
+  // reconnect mode: the command that drops the publisher (e.g. `docker restart
+  // <sink>`). The encoder runs at the declared bitrate before the drop, so the
+  // rebuild's capped bootstrap rate is a visible fall back.
   std::string sink_restart_cmd;
 };
 
@@ -214,8 +213,8 @@ auto usage(const char* argv0) -> void
                "          [--stat-url http://127.0.0.1:18080/stat] "
                "[--duration 12] [--fps 30]\n"
                "          [--fixture build/av1-fixture.ts]  (transcode-av1)\n"
-               "          [--measured-kbps 6000 --sink-restart-cmd 'docker "
-               "restart <sink>']  (reconnect)\n",
+               "          [--sink-restart-cmd 'docker restart <sink>']  "
+               "(reconnect)\n",
                argv0);
 }
 
@@ -1202,8 +1201,6 @@ auto main(int argc, char** argv) -> int
       opts.height = std::atoi(next().c_str());
     } else if (arg == "--bitrate") {
       opts.bitrate_kbps = std::atoi(next().c_str());
-    } else if (arg == "--measured-kbps") {
-      opts.measured_kbps = std::atoi(next().c_str());
     } else if (arg == "--sink-restart-cmd") {
       opts.sink_restart_cmd = next();
     } else {
@@ -1611,26 +1608,23 @@ auto main(int argc, char** argv) -> int
   }
 
   if (reconnect_mode && reconnect_ok) {
-    // The encoder has to be at the measured-link target before the drop, so the
-    // rebuild's bootstrap rate is a visible fall back and the ramp back after the
-    // republish is observable.
-    steady_kbps =
-        derive_transcode_bitrate_kbps(opts.measured_kbps, opts.bitrate_kbps);
-    bootstrap_kbps =
-        derive_transcode_bootstrap_kbps(opts.measured_kbps, opts.bitrate_kbps);
+    // The encoder runs at the declared rate before the drop, so the rebuild's
+    // bootstrap (the capped opening rate) is a visible fall back and the ramp
+    // back to the declared target after the republish is observable.
+    steady_kbps = derive_transcode_bitrate_kbps(opts.bitrate_kbps);
+    bootstrap_kbps = derive_transcode_bootstrap_kbps(opts.bitrate_kbps);
     if (bootstrap_kbps >= steady_kbps) {
       // Without a gap between the two the rebuild's rate proves nothing: a
-      // bootstrap equal to the measured target is the defect, not the subject.
+      // bootstrap equal to the declared target is the defect, not the subject.
       reconnect_ok = false;
       reconnect_failure = std::format(
           "the scenario cannot distinguish the connect bootstrap ({} kbps) from "
-          "the measured target ({} kbps)",
+          "the declared target ({} kbps)",
           bootstrap_kbps, steady_kbps);
     }
   }
 
   if (reconnect_mode && reconnect_ok) {
-    out.retarget_bitrate(opts.measured_kbps);
     const auto ramp_deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds {5};
     while (std::chrono::steady_clock::now() < ramp_deadline
@@ -1645,9 +1639,9 @@ auto main(int argc, char** argv) -> int
     if (pre_drop_kbps != steady_kbps) {
       reconnect_ok = false;
       reconnect_failure = std::format(
-          "encoder stayed at {} kbps after a {} kbps measurement; the measured "
-          "target {} kbps was never applied",
-          pre_drop_kbps, opts.measured_kbps, steady_kbps);
+          "encoder stayed at {} kbps; the declared target {} kbps was never "
+          "applied",
+          pre_drop_kbps, steady_kbps);
     } else {
       // Taken before the drop: the attempt the drop kills and the attempts that
       // retry a destination which is not back yet are what the bound is about.
@@ -1699,9 +1693,9 @@ auto main(int argc, char** argv) -> int
           reconnects_during, out.state_name(),
           out.last_error().empty() ? "(none)" : out.last_error());
     } else {
-      // Settle on the republished session: the measured-link rate must come back,
-      // otherwise the cap would have replaced live tracking instead of bounding
-      // the connect phase.
+      // Settle on the republished session: the declared rate must come back,
+      // otherwise the cap would have replaced the steady rate instead of
+      // bounding the connect phase.
       const auto settle_until = std::chrono::steady_clock::now()
           + std::chrono::seconds {2};
       while (std::chrono::steady_clock::now() < settle_until) {
@@ -2006,7 +2000,7 @@ auto main(int argc, char** argv) -> int
               last_server ? *last_server : -1LL, *baseline.bytes_in,
               server_delta);
   if (reconnect_mode) {
-    std::printf("connect bootstrap    %d kbps (measured target %d kbps)\n",
+    std::printf("connect bootstrap    %d kbps (declared target %d kbps)\n",
                 bootstrap_kbps, steady_kbps);
     std::printf("pre-drop bitrate     %d kbps\n", pre_drop_kbps);
     std::printf("bootstrap on rebuild %s\n", saw_bootstrap ? "yes" : "no");

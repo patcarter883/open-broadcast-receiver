@@ -1157,49 +1157,12 @@ auto main(int argc, char** argv) -> int
         }
       });
 
-  // --- transcode rate from the measured link (§4.3) -------------------------
-  // One sample a second of the RIST payload counter is the rate the link is
-  // actually delivering. Every transcode output re-derives its encoder target
-  // from it (transcode_bitrate_policy), so the portal's metadata-derived figure
-  // stops being the running rate as soon as there is a measurement. The counter
-  // is cumulative and atomically bumped per payload, so no pipeline or receive
-  // lock is taken here; `lifecycle` only guards the outputs vector.
-  std::thread link_controller(
-      [&]() -> void
-      {
-        uint64_t prev_bytes = 0;
-        auto prev_time = std::chrono::steady_clock::now();
-        while (!shutting_down.load(std::memory_order_acquire)) {
-          std::this_thread::sleep_for(k_watchdog_tick);
-          const auto now = std::chrono::steady_clock::now();
-          const uint64_t bytes =
-              ctx.state.rist_bytes.load(std::memory_order_relaxed);
-          const std::chrono::duration<double> elapsed = now - prev_time;
-          const uint64_t delta = bytes >= prev_bytes ? bytes - prev_bytes : 0;
-          prev_bytes = bytes;
-          prev_time = now;
-          if (!ctx.state.is_running.load(std::memory_order_acquire)) {
-            continue;
-          }
-          if (delta == 0 || elapsed.count() <= 0.0) {
-            continue;  // no payload this window: keep the last measurement
-          }
-          const auto kbps = static_cast<int>(
-              static_cast<double>(delta) * 8.0 / elapsed.count() / 1000.0);
-          std::lock_guard<std::mutex> life(lifecycle);
-          for (std::unique_ptr<output>& out : sess.outputs) {
-            out->retarget_bitrate(kbps);
-          }
-        }
-      });
-
   int sig = 0;
   sigwait(&sigset, &sig);
   std::cout << "\nSignal " << sig << " received; shutting down...\n";
 
   shutting_down.store(true, std::memory_order_release);
   watchdog.join();
-  link_controller.join();
 
   control.stop_listening();
   {

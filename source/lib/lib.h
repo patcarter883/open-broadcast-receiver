@@ -89,70 +89,52 @@ struct transcode_config
 };
 
 // ---------------------------------------------------------------------------
-// Transcode rate policy: the encoder target follows the link the receiver can
-// actually see.
+// Transcode rate policy: the encoder target is the portal's declared bitrate.
 //
-// The portal's `bitrate_kbps` is computed from destination metadata (codec,
-// resolution, frame rate), which is why a 1440p h265 destination arrives as
-// ~29860 kbps no matter what the uplink is doing. The receiver holds the one
-// first-hand link figure in the path: the payload rate arriving over RIST,
-// measured once a second from the cumulative byte counter. A target above that
-// figure cannot be delivered by the link the content is already crossing, so
-// the target is derived from it and the portal value is used only until a
-// measurement exists (session just started, or the feed has not produced a
-// full window yet).
+// A transcode node is not the constrained link. It sits on known, adequate
+// bandwidth (e.g. 1000/400 Mbit symmetric-ish fibre), and the rate it should
+// re-encode to is the operator's declared `bitrate_kbps` for the destination --
+// a stable target, not a figure re-derived every second.
 //
-// The share keeps the re-encode below the measured rate instead of equal to
-// it: the transcode output and the retransmission it triggers both ride the
-// same budget, and a target that matches the measured rate leaves no room for
-// either.
+// This used to derive the target from the *ingest* payload counter, once a
+// second, at 90 % of whatever it read. That was a closed loop with no external
+// reference: the target set the encode rate, the encode rate set the ingest
+// rate, and the ingest rate set the next target. A jittery window swung the
+// target 4.7<->8.6 Mbit, the CBR encoder was re-targeted mid-GOP and starved
+// frames (a slideshow on the destination), and YouTube flagged the swinging
+// stream as low/unstable bitrate. Removed: a node's rate is declared, not
+// measured. Link adaptation belongs on the constrained egress (the encoder's
+// WAN-RIST leg), never on a node's LAN ingest into its own transcoder.
 // ---------------------------------------------------------------------------
 struct transcode_bitrate_policy
 {
-  static constexpr int link_share_percent = 90;  // of the measured rate
-  // Quality floor: below this a transcode is not worth publishing, so a link
-  // measured above the floor never gets a lower target. A link measured BELOW
-  // the floor wins -- asking for more than the link carries is the failure this
-  // policy exists to prevent.
-  static constexpr int floor_kbps = 1000;
-  // Absolute ceiling: a single live re-encode above this is past what the
-  // hardware tier and a live uplink sustain, whatever the measurement says.
-  static constexpr int ceiling_kbps = 24000;
-  // Re-target hysteresis: a new target is only pushed to the running encoder
-  // when it differs by at least this much (kbps) AND this share (percent), so
-  // per-second measurement jitter does not thrash the rate control.
-  static constexpr int reselect_min_kbps = 500;
-  static constexpr int reselect_min_percent = 10;
   // Rate a connect attempt starts at while the destination has not accepted a
   // publish yet. rtmp2sink holds the first FLV tag for the length of the
-  // handshake, chunk-size and publish exchange (6-7 s against a local sink), and
-  // the transit buffer behind it fills at whatever rate the encoder is told to
-  // run at. At the measured-link target that buffer is full before the handshake
-  // returns; at this rate it takes several times longer, which is the margin the
-  // connect phase needs. The measured target is applied once publish is
-  // confirmed.
+  // handshake, chunk-size and publish exchange, and the transit buffer behind it
+  // fills at whatever rate the encoder is told to run at; a lower opening rate
+  // gives that buffer the margin the connect phase needs. The declared rate is
+  // applied once publish is confirmed.
   static constexpr int bootstrap_ceiling_kbps = 2000;
+  // Re-target hysteresis: a new target is only pushed to the running encoder
+  // when it differs by at least this much, so a jitter in the declared rate does
+  // not thrash the rate control.
+  static constexpr int reselect_min_kbps = 500;
 };
 
-// The encoder target for one transcode output. `measured_link_kbps` is the
-// measured payload rate (0 = no measurement); `portal_kbps` is the /start
-// value (0 = the portal asked for the encoder default). Returns 0 only when
-// there is neither a measurement nor a portal value, meaning "leave the
-// encoder at its own default".
-auto derive_transcode_bitrate_kbps(int measured_link_kbps, int portal_kbps)
-    -> int;
+// The encoder target for one transcode output: the portal's declared
+// `bitrate_kbps` (0 = the portal asked for the encoder default, so leave the
+// encoder alone).
+auto derive_transcode_bitrate_kbps(int portal_kbps) -> int;
 
 // The rate one connect attempt starts at, before the destination has confirmed
-// the publish. With no measurement this is the declared rate; with a measurement
-// it is capped at
-// transcode_bitrate_policy::bootstrap_ceiling_kbps (or the declared rate, when
-// that is lower) so the transit buffer outlasts the handshake. The steady
-// derive_transcode_bitrate_kbps target is applied once publish is confirmed.
-auto derive_transcode_bootstrap_kbps(int measured_link_kbps, int portal_kbps)
-    -> int;
+// the publish: the declared rate, capped at
+// transcode_bitrate_policy::bootstrap_ceiling_kbps so the transit buffer
+// outlasts the handshake. The declared rate is applied once publish is
+// confirmed.
+auto derive_transcode_bootstrap_kbps(int portal_kbps) -> int;
 
 // True when moving from `current_kbps` to `next_kbps` is worth re-targeting a
-// running encoder for (see reselect_min_* above).
+// running encoder for. Only material changes should touch a live encoder.
 auto bitrate_change_is_material(int current_kbps, int next_kbps) -> bool;
 
 

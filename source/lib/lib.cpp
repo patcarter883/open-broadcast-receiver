@@ -1221,47 +1221,21 @@ auto validate_and_pin_outputs(receiver_config& cfg,
 // Transcode rate policy (public API)
 // ---------------------------------------------------------------------------
 
-auto derive_transcode_bitrate_kbps(int measured_link_kbps, int portal_kbps)
-    -> int
+auto derive_transcode_bitrate_kbps(int portal_kbps) -> int
 {
-  if (measured_link_kbps <= 0) {
-    // No measurement: the portal's figure is the only statement about rate,
-    // and 0 there means "leave the encoder at its own default".
-    return portal_kbps > 0 ? portal_kbps : 0;
-  }
-  const int share =
-      measured_link_kbps * transcode_bitrate_policy::link_share_percent / 100;
-  if (share <= 0) {
-    return portal_kbps > 0 ? portal_kbps : 0;
-  }
-  if (share < transcode_bitrate_policy::floor_kbps) {
-    // The link itself is the limit: a floor above it would be a target the path
-    // has never carried.
-    return share;
-  }
-  return std::min(share, transcode_bitrate_policy::ceiling_kbps);
+  // A node's rate is declared, not measured (see transcode_bitrate_policy).
+  // 0 means "leave the encoder at its own default".
+  return portal_kbps > 0 ? portal_kbps : 0;
 }
 
-auto derive_transcode_bootstrap_kbps(int measured_link_kbps, int portal_kbps)
-    -> int
+auto derive_transcode_bootstrap_kbps(int portal_kbps) -> int
 {
-  if (measured_link_kbps <= 0) {
-    // No measurement: the declared rate is the only statement about rate, and
-    // it is what a first attempt has always run at.
-    return derive_transcode_bitrate_kbps(0, portal_kbps);
+  if (portal_kbps <= 0) {
+    return 0;  // neither a declared rate to start from
   }
-  const int steady =
-      derive_transcode_bitrate_kbps(measured_link_kbps, portal_kbps);
-  if (steady <= 0) {
-    return 0;  // neither a measurement nor a declared rate to start from
-  }
-  const int declared = portal_kbps > 0
-      ? std::min(portal_kbps, transcode_bitrate_policy::bootstrap_ceiling_kbps)
-      : transcode_bitrate_policy::bootstrap_ceiling_kbps;
-  // Never above the steady target: the connect phase starts lower and is
-  // re-targeted upwards, so a link already measured below the bootstrap rate
-  // keeps its own (lower) target throughout.
-  return std::min(declared, steady);
+  // Open below the declared rate so the transit buffer outlasts the handshake;
+  // the declared rate is applied once publish is confirmed.
+  return std::min(portal_kbps, transcode_bitrate_policy::bootstrap_ceiling_kbps);
 }
 
 auto bitrate_change_is_material(int current_kbps, int next_kbps) -> bool
@@ -1274,10 +1248,7 @@ auto bitrate_change_is_material(int current_kbps, int next_kbps) -> bool
   }
   const int delta = next_kbps > current_kbps ? next_kbps - current_kbps
                                              : current_kbps - next_kbps;
-  const int percent =
-      current_kbps * transcode_bitrate_policy::reselect_min_percent / 100;
-  return delta >= transcode_bitrate_policy::reselect_min_kbps
-      && delta >= percent;
+  return delta >= transcode_bitrate_policy::reselect_min_kbps;
 }
 
 auto rist_flow_accumulator::add(const rist_flow_delta& delta,

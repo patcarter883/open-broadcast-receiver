@@ -223,17 +223,11 @@ public:
   // Encoder target in kbps currently applied, or 0 while the encoder runs at
   // its own default (copy-only outputs always report 0). While a connect
   // attempt has not confirmed its publish this is the bootstrap rate; it moves
-  // to the measured-link target on confirmation.
+  // to the declared rate on confirmation.
   [[nodiscard]] auto bitrate_kbps() const -> int
   {
     return m_applied_bitrate_kbps.load(std::memory_order_relaxed);
   }
-  // Hand the latest measured link rate to this output. A transcode output
-  // re-derives its encoder target from it (see transcode_bitrate_policy) and
-  // re-targets the running encoder when the change is material; a copy-only
-  // output ignores it. Called from the link-rate controller thread, never from
-  // the pipeline's own.
-  auto retarget_bitrate(int measured_link_kbps) -> void;
   // Whole-frame drops on this output's frame_ring cursor (transcode only).
   [[nodiscard]] auto frames_dropped() const -> uint64_t
   {
@@ -338,15 +332,15 @@ private:
   // stall or an unestablished publish. Returns false when the attempt must end.
   auto judge_drain(std::chrono::milliseconds held) -> bool;
   // The encoder target this attempt should run at right now: the bootstrap rate
-  // until publish is confirmed, the measured-link target afterwards.
+  // until publish is confirmed, the declared rate afterwards.
   [[nodiscard]] auto current_target_kbps() const -> int;
   // Apply `target_kbps` to the running encoder when it differs materially from
-  // the applied rate. Runs on the worker or link-controller thread; the encoder
-  // is reached through a reference to the pipeline taken under m_pipe_mutex.
+  // the applied rate. Runs on the worker thread; the encoder is reached through
+  // a reference to the pipeline taken under m_pipe_mutex.
   auto apply_encoder_bitrate(int target_kbps) -> void;
   // First confirmation that this attempt is publishing: the sink has accepted
   // media past the handshake. Retires the connect-window exemption and ramps
-  // the encoder from the bootstrap rate to the measured-link target.
+  // the encoder from the bootstrap rate to the declared rate.
   auto confirm_publish() -> void;
   static auto appsrc_drained(GstPad* pad, GstPadProbeInfo* info, gpointer self)
       -> GstPadProbeReturn;
@@ -514,11 +508,9 @@ private:
   // Re-resolve hook (may be empty: literal-IP destinations and unit tests).
   repin_fn m_repin;
 
-  // Latest measured ingest rate handed in by the link-rate controller (0 = no
-  // measurement yet) and the target actually written to the encoder (0 = the
-  // encoder's own default). Both are read at pipeline build time, which is why
-  // they are atomics rather than plain members.
-  std::atomic<int> m_measured_link_kbps {0};
+  // The target actually written to the encoder (0 = the encoder's own default).
+  // Read at pipeline build time, which is why it is an atomic rather than a
+  // plain member.
   std::atomic<int> m_applied_bitrate_kbps {0};
 };
 

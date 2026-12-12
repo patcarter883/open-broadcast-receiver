@@ -277,25 +277,11 @@ auto output::pipeline() const -> GstElement*
   return GST_ELEMENT(gst_object_ref(m_pipeline));
 }
 
-auto output::retarget_bitrate(int measured_link_kbps) -> void
-{
-  if (m_cfg.transcode.target == transcode_target::none) {
-    return;  // copy-only: no encoder to re-target
-  }
-  if (measured_link_kbps < 0) {
-    measured_link_kbps = 0;
-  }
-  m_measured_link_kbps.store(measured_link_kbps, std::memory_order_relaxed);
-  apply_encoder_bitrate(current_target_kbps());
-}
-
 auto output::current_target_kbps() const -> int
 {
-  const int measured = m_measured_link_kbps.load(std::memory_order_relaxed);
   return m_publish_confirmed.load(std::memory_order_acquire)
-      ? derive_transcode_bitrate_kbps(measured, m_cfg.transcode.bitrate_kbps)
-      : derive_transcode_bootstrap_kbps(measured,
-                                        m_cfg.transcode.bitrate_kbps);
+      ? derive_transcode_bitrate_kbps(m_cfg.transcode.bitrate_kbps)
+      : derive_transcode_bootstrap_kbps(m_cfg.transcode.bitrate_kbps);
 }
 
 auto output::apply_encoder_bitrate(int target_kbps) -> void
@@ -322,11 +308,8 @@ auto output::apply_encoder_bitrate(int target_kbps) -> void
     if (has_property(venc, "bitrate")) {
       g_object_set(venc, "bitrate", static_cast<gint>(target_kbps), nullptr);
       m_applied_bitrate_kbps.store(target_kbps, std::memory_order_relaxed);
-      log(std::format(
-          "bitrate {} -> {} kbps (link measured {} kbps, portal {} kbps)\n",
-          applied, target_kbps,
-          m_measured_link_kbps.load(std::memory_order_relaxed),
-          m_cfg.transcode.bitrate_kbps));
+      log(std::format("bitrate {} -> {} kbps (declared {} kbps)\n", applied,
+                      target_kbps, m_cfg.transcode.bitrate_kbps));
     }
     gst_object_unref(venc);
   }
@@ -341,9 +324,8 @@ auto output::confirm_publish() -> void
     return;  // copy-only: no encoder to ramp
   }
   const int bootstrap = m_applied_bitrate_kbps.load(std::memory_order_relaxed);
-  const int steady = derive_transcode_bitrate_kbps(
-      m_measured_link_kbps.load(std::memory_order_relaxed),
-      m_cfg.transcode.bitrate_kbps);
+  const int steady =
+      derive_transcode_bitrate_kbps(m_cfg.transcode.bitrate_kbps);
   if (steady > 0 && bitrate_change_is_material(bootstrap, steady)) {
     log(std::format("publish confirmed; ramping encoder from the connect "
                     "bootstrap to {} kbps\n",
@@ -1598,12 +1580,10 @@ auto output::build_pipeline(std::string& err) -> bool
         }
         log(std::format(
             "output {}: encoder {} bitrate={} kbps gop={} (connect target "
-            "{}/gop {}, link {} kbps, portal {} kbps) hardware-required, "
+            "{}/gop {}, declared {} kbps) hardware-required, "
             "va-device={}\n",
             m_cfg.id, chosen_encoder, applied_bitrate, applied_gop,
-            target_kbps, m_cfg.transcode.gop,
-            m_measured_link_kbps.load(std::memory_order_relaxed),
-            m_cfg.transcode.bitrate_kbps,
+            target_kbps, m_cfg.transcode.gop, m_cfg.transcode.bitrate_kbps,
             va_device != nullptr ? va_device : "n/a"));
         g_free(va_device);
       }
