@@ -327,7 +327,7 @@ auto main() -> int {
   es.audio = true;
   const transcode_config copy{}; // no transcode: the copy/remux template
   const std::string tmpl =
-      output_template(output_proto::rtmp, copy, nullptr, es);
+      output_template_string(output_proto::rtmp, copy, nullptr, es);
   const std::string output_caps = caps_property_after(tmpl, "appsrc name=asrc");
   expect(output_caps.find("audio/mpeg") != std::string::npos,
          "the ES audio appsrc declares audio/mpeg caps: " + output_caps);

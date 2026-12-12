@@ -4,6 +4,7 @@
 #include "fanout/output.h"
 
 #include "fanout/appsrc_cap.h"
+#include "pipeline/pipeline_builder.h"
 #include "fanout/hls_uploader.h"
 
 #include <algorithm>
@@ -53,6 +54,9 @@ constexpr auto k_feed_stats_period = std::chrono::seconds(2);
 constexpr int k_audio_rate = 48000;
 constexpr int k_audio_channels = 2;
 constexpr int k_audio_bitrate_bps = 128000;
+// An hls segment is 2 s of media, in nanoseconds. splitmuxsink cuts on
+// keyframes, so this is the segment's upper bound rather than its exact length.
+constexpr std::uint64_t k_hls_segment_ns = 2'000'000'000ULL;
 
 // The appsrcs of a standby-enabled output (see es_input_spec). block=false for
 // the same reason the ts path's are: a stalled sink must not park the feed
@@ -455,6 +459,169 @@ constexpr auto es_chain_for(codec c) -> es_video_chain
 // the explicit muxer of the FLV and TS templates; an hls output has none,
 // because its muxer is the segmenter's own (splitmuxsink muxer=mpegtsmux), so
 // the segmenter is what an audio branch links into.
+// The caps the string mirror spells for the audio branch appsrc/tail, shared
+// with the tests that assert stage/output framing agreement.
+constexpr std::string_view k_es_audio_appsrc_caps =
+    "audio/mpeg,mpegversion=4,stream-format=adts,parsed=true";
+constexpr std::string_view k_acaps_caps =
+    "audio/mpeg,mpegversion=4,stream-format=raw";
+
+// Add the audio branch (aq -> aacparse -> [transcode chain] -> acaps). When
+// `head` is given it is linked into aq (the ES-ring case: an audio appsrc);
+// when it is null aq's sink is left open for the demuxer's pad-added handler.
+// Nothing here reaches the muxer: acaps is linked by the caller.
+auto add_audio_branch(pipeline_builder& b, bool transcode,
+                      GstElement* head = nullptr) -> bool
+{
+  GstElement* aq = b.add("queue", "aq");
+  GstElement* parse = b.add("aacparse", "aparse");
+  GstElement* acaps = b.add("capsfilter", "acaps");
+  if (aq == nullptr || parse == nullptr || acaps == nullptr) {
+    return false;
+  }
+  b.set_caps(acaps, "caps", k_acaps_caps.data());
+  if (head != nullptr && !b.link(head, aq)) {
+    return false;
+  }
+  if (!b.link(aq, parse)) {
+    return false;
+  }
+  if (!transcode) {
+    return b.link(parse, acaps);
+  }
+  GstElement* adec = b.add("avdec_aac", "adec");
+  GstElement* aconv = b.add("audioconvert", "aconv");
+  GstElement* aresample = b.add("audioresample", "aresample");
+  GstElement* raws = b.add("capsfilter", nullptr);
+  GstElement* aenc = b.add("avenc_aac", "aenc");
+  GstElement* aencparse = b.add("aacparse", "aencparse");
+  if (adec == nullptr || aconv == nullptr || aresample == nullptr
+      || raws == nullptr || aenc == nullptr || aencparse == nullptr) {
+    return false;
+  }
+  const std::string raw_caps = std::format("audio/x-raw,rate={},channels={}",
+                                           k_audio_rate, k_audio_channels);
+  b.set_caps(raws, "caps", raw_caps.c_str());
+  b.set(aenc, "bitrate", k_audio_bitrate_bps);
+  return b.link(parse, adec) && b.link(adec, aconv)
+      && b.link(aconv, aresample) && b.link(aresample, raws)
+      && b.link(raws, aenc) && b.link(aenc, aencparse)
+      && b.link(aencparse, acaps);
+}
+
+// Add an appsrc with the shared live/no-block configuration.
+auto add_appsrc(pipeline_builder& b, const char* name, const char* caps)
+    -> GstElement*
+{
+  GstElement* src = b.add("appsrc", name);
+  if (src == nullptr) {
+    return nullptr;
+  }
+  b.set(src, "is-live", true);
+  b.set(src, "format", "time");
+  b.set(src, "block", false);
+  b.set(src, "max-bytes", static_cast<guint64>(4194304));
+  b.set_caps(src, "caps", caps);
+  return src;
+}
+
+// Splitmuxsink segmenter (muxer=mpegtsmux) named hsink, plus the shared ddrop
+// funnel. Returns the segmenter so a video/audio branch can request its pads.
+auto add_hls_segmenter(pipeline_builder& b,
+                       const std::string& dir,
+                       std::string& err) -> GstElement*
+{
+  GstElement* hsink = b.add("splitmuxsink", "hsink");
+  GstElement* ddrop = b.add("funnel", "ddrop");
+  GstElement* drop_sink = b.add("fakesink", nullptr);
+  if (hsink == nullptr || ddrop == nullptr || drop_sink == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  b.set(hsink, "muxer-factory", "mpegtsmux");
+  const std::string location = dir + "/%05d.ts";
+  b.set(hsink, "location", location.c_str());
+  b.set(hsink, "max-size-time", static_cast<guint64>(k_hls_segment_ns));
+  b.set(drop_sink, "sync", false);
+  b.set(drop_sink, "async", false);
+  if (!b.link(ddrop, drop_sink)) {
+    b.finish(err);
+    return nullptr;
+  }
+  return hsink;
+}
+
+// The shared drop funnel (ddrop -> fakesink sync=false async=false).
+auto add_drop_funnel(pipeline_builder& b) -> bool
+{
+  GstElement* ddrop = b.add("funnel", "ddrop");
+  GstElement* drop_sink = b.add("fakesink", nullptr);
+  if (ddrop == nullptr || drop_sink == nullptr) {
+    return false;
+  }
+  b.set(drop_sink, "sync", false);
+  b.set(drop_sink, "async", false);
+  return b.link(ddrop, drop_sink);
+}
+
+// The video tail shared by transcode outputs: head -> queue -> [vapostproc ->
+// size] -> NV12 pin -> encoder -> parser(config-interval=-1) -> mux_caps.
+// Returns the tail capsfilter (whose src the caller links into the muxer).
+auto add_transcode_video(pipeline_builder& b,
+                         GstElement* head,
+                         const transcode_config& transcode,
+                         const char* encoder,
+                         const char* parser,
+                         const char* mux_caps,
+                         std::string& err) -> GstElement*
+{
+  GstElement* queue = b.add("queue", nullptr);
+  GstElement* enc = b.add(encoder, "venc");
+  GstElement* parse = b.add(parser, nullptr);
+  GstElement* tail = b.add("capsfilter", nullptr);
+  if (queue == nullptr || enc == nullptr || parse == nullptr
+      || tail == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  b.set(parse, "config-interval", -1);
+  b.set_caps(tail, "caps", mux_caps);
+  if (!b.link(head, queue)) {
+    b.finish(err);
+    return nullptr;
+  }
+  GstElement* prev = queue;
+  const bool scaled = transcode.scale_width > 0 && transcode.scale_height > 0;
+  if (scaled) {
+    GstElement* scale = b.add("vapostproc", nullptr);
+    if (scale == nullptr || !b.link(prev, scale)) {
+      b.finish(err);
+      return nullptr;
+    }
+    prev = scale;
+  }
+  // The encoder is handed 4:2:0 8-bit and nothing else; an output size is
+  // folded into the same filter, so a destination gets the size it was
+  // promised rather than the ingest size.
+  const std::string raw_caps = std::format(
+      "video/x-raw,{}format=NV12",
+      scaled ? std::format("width={},height={},", transcode.scale_width,
+                           transcode.scale_height)
+             : std::string {});
+  GstElement* raw = b.add("capsfilter", nullptr);
+  if (raw == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  b.set_caps(raw, "caps", raw_caps.c_str());
+  if (!b.link(prev, raw) || !b.link(raw, enc) || !b.link(enc, parse)
+      || !b.link(parse, tail)) {
+    b.finish(err);
+    return nullptr;
+  }
+  return tail;
+}
+
 auto muxer_element(GstElement* pipeline) -> GstElement*
 {
   if (pipeline == nullptr) {
@@ -467,11 +634,6 @@ auto muxer_element(GstElement* pipeline) -> GstElement*
   return mux;
 }
 
-// An hls segment is 2 s of media, in nanoseconds: a clock-time property is not
-// written as "2s" in a gst_parse string, so the value is stated in the unit the
-// parser accepts. splitmuxsink cuts on keyframes, so this is the segment's
-// upper bound rather than its exact length.
-constexpr std::uint64_t k_hls_segment_ns = 2'000'000'000ULL;
 
 // The tail every hls template ends in. splitmuxsink is the destination: it cuts
 // the transport stream into `<dir>/%05d.ts` fragments and its own muxer
@@ -511,7 +673,7 @@ auto hls_spool_dir(std::string_view output_id) -> std::string
   return (root / "obr-hls" / name).string();
 }
 
-auto output_template(output_proto proto,
+auto output_template_string(output_proto proto,
                      const transcode_config& transcode,
                      const char* encoder,
                      const es_input_spec& es,
@@ -840,6 +1002,369 @@ auto output_template(output_proto proto,
   return {};
 }
 
+// ---------------------------------------------------------------------------
+// Graph construction (the product's build path)
+// ---------------------------------------------------------------------------
+//
+// output_template() assembles every output shape element-by-element. Each link
+// is stated explicitly, so the class of bug this migration exists to remove --
+// gst_parse_launch treating an unlinked `queue` as a separate chain head and
+// building a branch attached to nothing -- is not expressible here. The shapes
+// match output_template_string() exactly; pipeline_build_test holds the two in
+// step.
+//
+// The muxer's video/audio pads are REQUEST pads. Video is requested and linked
+// here at build time; audio is deliberately left for attach_*_audio_branch to
+// request, because a starved audio pad holds flvmux in PAUSED with no error.
+auto output_template(output_proto proto,
+                     const transcode_config& transcode,
+                     const char* encoder,
+                     const es_input_spec& es,
+                     const std::string& hls_dir,
+                     std::string& err) -> GstElement*
+{
+  // A segmenter needs a directory to write into; with none there is nothing to
+  // build, and no graph is better than one writing to an unconfigured path.
+  if (proto == output_proto::hls && hls_dir.empty()) {
+    err = "hls output has no spool directory";
+    return nullptr;
+  }
+
+  constexpr const char* k_mpegts_caps = "video/mpegts,systemstream=true";
+  pipeline_builder b;
+  const bool es_mode = transcode.target == transcode_target::none && es.enabled;
+
+  // ---- Standby-enabled copy: remux access units from the es_ring ----------
+  if (es_mode) {
+    const es_video_chain chain = es_chain_for(es.video_codec);
+    GstElement* osrc = add_appsrc(b, "osrc", chain.appsrc_caps);
+    GstElement* parse = b.add(chain.parser, nullptr);
+    GstElement* vcap = b.add("capsfilter", nullptr);
+    if (osrc == nullptr || parse == nullptr || vcap == nullptr) {
+      b.finish(err);
+      return nullptr;
+    }
+    b.set(parse, "config-interval", -1);
+    b.set_caps(vcap, "caps", chain.mux_caps);
+    if (!b.link(osrc, parse) || !b.link(parse, vcap)) {
+      b.finish(err);
+      return nullptr;
+    }
+    switch (proto) {
+      case output_proto::srt:
+      case output_proto::rist: {
+        GstElement* mux = b.add("mpegtsmux", "mux");
+        GstElement* sink = b.add(proto == output_proto::srt ? "srtsink"
+                                                           : "ristsink",
+                                 "osink");
+        if (mux == nullptr || sink == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(mux, "alignment", 7);
+        if (proto == output_proto::srt) {
+          b.set(sink, "wait-for-connection", false);
+        }
+        if (!b.link(vcap, mux) || !b.link(mux, sink)) {
+          b.finish(err);
+          return nullptr;
+        }
+        GstElement* acaps = nullptr;
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+          acaps = b.find("acaps");
+          if (acaps == nullptr
+              || !b.link_into_request(acaps, mux, {"sink_%d"})) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+        return b.finish(err);
+      }
+      case output_proto::rtmp:
+      case output_proto::rtmps: {
+        GstElement* mux = b.add(chain.flv_mux, "mux");
+        GstElement* sink = b.add("rtmp2sink", "osink");
+        if (mux == nullptr || sink == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(mux, "streamable", true);
+        b.set(mux, "latency", static_cast<guint64>(1000000000));
+        b.set(sink, "async-connect", true);
+        if (!b.link(vcap, mux) || !b.link(mux, sink)) {
+          b.finish(err);
+          return nullptr;
+        }
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+        if (!add_drop_funnel(b)) {
+          b.finish(err);
+          return nullptr;
+        }
+        return b.finish(err);
+      }
+      case output_proto::hls: {
+        GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
+        if (hsink == nullptr
+            || !b.link_into_request(vcap, hsink, {"video"})) {
+          b.finish(err);
+          return nullptr;
+        }
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+        return b.finish(err);
+      }
+    }
+    return nullptr;
+  }
+
+  // ---- Copy-only (no re-encode) ------------------------------------------
+  if (transcode.target == transcode_target::none) {
+    switch (proto) {
+      case output_proto::srt:
+      case output_proto::rist: {
+        GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+        GstElement* tsparse = b.add("tsparse", nullptr);
+        GstElement* sink = b.add(proto == output_proto::srt ? "srtsink"
+                                                           : "ristsink",
+                                 "osink");
+        if (osrc == nullptr || tsparse == nullptr || sink == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(tsparse, "alignment", 7);
+        if (proto == output_proto::srt) {
+          b.set(sink, "wait-for-connection", false);
+        }
+        if (!b.link(osrc, tsparse) || !b.link(tsparse, sink)) {
+          b.finish(err);
+          return nullptr;
+        }
+        return b.finish(err);
+      }
+      case output_proto::rtmp:
+      case output_proto::rtmps: {
+        GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+        GstElement* tsparse = b.add("tsparse", nullptr);
+        GstElement* demux = b.add("tsdemux", "d");
+        GstElement* vq = b.add("queue", "vq");
+        GstElement* vparse = b.add("h264parse", nullptr);
+        GstElement* vcap = b.add("capsfilter", nullptr);
+        GstElement* mux = b.add("flvmux", "mux");
+        GstElement* sink = b.add("rtmp2sink", "osink");
+        if (osrc == nullptr || tsparse == nullptr || demux == nullptr
+            || vq == nullptr || vparse == nullptr || vcap == nullptr
+            || mux == nullptr || sink == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(tsparse, "set-timestamps", true);
+        b.set(tsparse, "alignment", 7);
+        b.set(vparse, "config-interval", -1);
+        b.set_caps(vcap, "caps",
+                   "video/x-h264,stream-format=avc,alignment=au");
+        b.set(mux, "streamable", true);
+        b.set(mux, "latency", static_cast<guint64>(1000000000));
+        b.set(sink, "async-connect", true);
+        // The demuxer is left unlinked; demux_pad_added routes each announced
+        // pad by caps to vq / aq / the ddrop funnel.
+        if (!b.link(osrc, tsparse) || !b.link(tsparse, demux)
+            || !b.link(vq, vparse) || !b.link(vparse, vcap)
+            || !b.link_into_request(vcap, mux, {"video"})
+            || !b.link(mux, sink) || !add_audio_branch(b, false)
+            || !add_drop_funnel(b)) {
+          b.finish(err);
+          return nullptr;
+        }
+        return b.finish(err);
+      }
+      case output_proto::hls: {
+        const es_video_chain chain = es_chain_for(es.video_codec);
+        GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+        GstElement* tsparse = b.add("tsparse", nullptr);
+        GstElement* demux = b.add("tsdemux", "d");
+        GstElement* vq = b.add("queue", "vq");
+        GstElement* vparse = b.add(chain.parser, nullptr);
+        GstElement* vcap = b.add("capsfilter", nullptr);
+        if (osrc == nullptr || tsparse == nullptr || demux == nullptr
+            || vq == nullptr || vparse == nullptr || vcap == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(tsparse, "set-timestamps", true);
+        b.set(tsparse, "alignment", 7);
+        b.set(vparse, "config-interval", -1);
+        b.set_caps(vcap, "caps", chain.mux_caps);
+        GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
+        if (hsink == nullptr
+            || !b.link(osrc, tsparse) || !b.link(tsparse, demux)
+            || !b.link(vq, vparse) || !b.link(vparse, vcap)
+            || !b.link_into_request(vcap, hsink, {"video"})
+            || !add_audio_branch(b, false)) {
+          b.finish(err);
+          return nullptr;
+        }
+        return b.finish(err);
+      }
+    }
+    return nullptr;
+  }
+
+  // ---- Transcode ---------------------------------------------------------
+  const char* enc = encoder != nullptr ? encoder : "";
+  const char* parser = transcode_target_parser(transcode.target);
+  const char* vcaps = transcode.target == transcode_target::h265
+      ? "video/x-h265,stream-format=hvc1,alignment=au,profile=main"
+      : "video/x-h264,stream-format=avc,alignment=au,profile=high";
+
+  switch (proto) {
+    case output_proto::rtmp:
+    case output_proto::rtmps: {
+      const char* mux_name = transcode_muxer(proto, transcode.target);
+      GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+      if (osrc == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      GstElement* tail =
+          add_transcode_video(b, osrc, transcode, enc, parser, vcaps, err);
+      GstElement* mux = b.add(mux_name, "mux");
+      GstElement* sink = b.add("rtmp2sink", "osink");
+      if (tail == nullptr || mux == nullptr || sink == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      b.set(mux, "streamable", true);
+      b.set(sink, "async-connect", true);
+      b.set(sink, "sync", false);
+      if (!b.link_into_request(tail, mux, {"video"}) || !b.link(mux, sink)) {
+        b.finish(err);
+        return nullptr;
+      }
+      if (es.enabled) {
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+      } else {
+        GstElement* asrc = add_appsrc(b, "asrc", k_mpegts_caps);
+        GstElement* atsparse = b.add("tsparse", nullptr);
+        GstElement* ademux = b.add("tsdemux", "ad");
+        if (asrc == nullptr || atsparse == nullptr || ademux == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(atsparse, "set-timestamps", true);
+        b.set(atsparse, "alignment", 7);
+        if (!b.link(asrc, atsparse) || !b.link(atsparse, ademux)
+            || !add_audio_branch(b, true)) {
+          b.finish(err);
+          return nullptr;
+        }
+      }
+      if (!add_drop_funnel(b)) {
+        b.finish(err);
+        return nullptr;
+      }
+      return b.finish(err);
+    }
+    case output_proto::srt:
+    case output_proto::rist: {
+      GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+      if (osrc == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      GstElement* tail =
+          add_transcode_video(b, osrc, transcode, enc, parser, vcaps, err);
+      GstElement* mux = b.add("mpegtsmux", nullptr);
+      GstElement* sink = b.add(proto == output_proto::srt ? "srtsink"
+                                                         : "ristsink",
+                               "osink");
+      if (tail == nullptr || mux == nullptr || sink == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      b.set(mux, "alignment", 7);
+      if (transcode.target == transcode_target::av1) {
+        b.set(mux, "enable-custom-mappings", true);
+      }
+      if (proto == output_proto::srt) {
+        b.set(sink, "wait-for-connection", false);
+      }
+      if (!b.link(tail, mux) || !b.link(mux, sink)) {
+        b.finish(err);
+        return nullptr;
+      }
+      return b.finish(err);
+    }
+    case output_proto::hls: {
+      GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+      if (osrc == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      GstElement* tail =
+          add_transcode_video(b, osrc, transcode, enc, parser, vcaps, err);
+      GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
+      if (tail == nullptr || hsink == nullptr
+          || !b.link_into_request(tail, hsink, {"video"})) {
+        b.finish(err);
+        return nullptr;
+      }
+      if (es.enabled) {
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+      } else {
+        GstElement* asrc = add_appsrc(b, "asrc", k_mpegts_caps);
+        GstElement* atsparse = b.add("tsparse", nullptr);
+        GstElement* ademux = b.add("tsdemux", "ad");
+        if (asrc == nullptr || atsparse == nullptr || ademux == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(atsparse, "set-timestamps", true);
+        b.set(atsparse, "alignment", 7);
+        if (!b.link(asrc, atsparse) || !b.link(atsparse, ademux)
+            || !add_audio_branch(b, true)) {
+          b.finish(err);
+          return nullptr;
+        }
+      }
+      return b.finish(err);
+    }
+  }
+  return nullptr;
+}
+
 auto output::build_pipeline(std::string& err) -> bool
 {
   // The parse string carries NO secrets and NO customer URLs — the sink is
@@ -883,26 +1408,20 @@ auto output::build_pipeline(std::string& err) -> bool
     }
   }
 
-  const std::string tmpl = output_template(
+  std::string build_err;
+  GstElement* built = output_template(
       m_cfg.type,
       m_cfg.transcode,
       is_transcode ? chosen_encoder.c_str() : nullptr,
       m_es.spec(),
-      m_hls_spool);
-
-  GError* gerr = nullptr;
-  GstElement* parsed = gst_parse_launch(tmpl.c_str(), &gerr);
+      m_hls_spool,
+      build_err);
   {
     std::lock_guard<std::mutex> guard(m_pipe_mutex);
-    m_pipeline = parsed;
+    m_pipeline = built;
   }
-  if (m_pipeline == nullptr || gerr != nullptr) {
-    err = (gerr != nullptr && gerr->message != nullptr)
-        ? gerr->message
-        : "gst_parse_launch failed";
-    if (gerr != nullptr) {
-      g_error_free(gerr);
-    }
+  if (m_pipeline == nullptr) {
+    err = build_err.empty() ? "could not build the output pipeline" : build_err;
     destroy_pipeline();
     return false;
   }

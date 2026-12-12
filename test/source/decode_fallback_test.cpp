@@ -409,7 +409,7 @@ auto main(int argc, char** argv) -> int
               && hw_caps.find("alignment=frame") != std::string::npos,
           "vaav1dec branch caps pin profile=main and alignment=frame, got "
               + hw_caps);
-    const std::string tmpl = decoder_template(codec::av1, "av1parse", "vaav1dec");
+    const std::string tmpl = decoder_template_string(codec::av1, "av1parse", "vaav1dec");
     check(tmpl.find("av1parse ! video/x-av1,profile=main,alignment=frame ! "
                     "vaav1dec") != std::string::npos,
           "the hardware branch pins vaav1dec's caps after the parser");

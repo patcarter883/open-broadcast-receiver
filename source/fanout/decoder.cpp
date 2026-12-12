@@ -6,6 +6,7 @@
 #include "fanout/decode_health.h"
 #include "fanout/source_codec.h"
 #include "fanout/pts_synth.h"
+#include "pipeline/pipeline_builder.h"
 
 #include <algorithm>
 #include <array>
@@ -383,63 +384,94 @@ auto decoder_branch_caps(const char* decoder) -> std::string
   return out;
 }
 
-auto decoder_template(codec /*in_codec*/,
-                      const char* source_parser,
-                      const char* decoder) -> std::string
+// Configure the video tail shared by both decode templates: vqueue -> parser
+// -> [branch caps] -> decoder -> videoconvert -> NV12 -> appsink. The parser is
+// NAMED by its factory so the startup probe (find_child) and the caps probe
+// both resolve it. Returns false with `err` set on any missing element/link.
+namespace
 {
-  // The parse element is chosen from the source codec and the decoder from the
-  // same alternatives list required_elements() preflights (lib.h), so the
-  // runtime can never pick an element the preflight did not check.
-  // Branch queues are named and linked per pad: tsdemux src pads are dynamic,
-  // and a pad-agnostic `d.` link would hand the audio pad to the video branch.
-  // The demuxer is deliberately NOT linked to the branch in the template: a
-  // static `d ! queue` in a parse string installs gst_parse_launch's own
-  // delayed link, which attaches whichever pad appears FIRST (the audio pad on
-  // this ingest) to the video branch. build_pipeline() routes the pads by caps
-  // instead, and the unlinked queue head is tolerated by gst_parse_launch.
-  // The parser's output is pinned to the fields the decoder fixes on its own
-  // sink pad. Without that pin av1parse keeps its default layout (alignment=tu,
-  // which is what av1dec wants) and the term the hardware decoder needs
-  // (alignment=frame) exists only if the negotiation happens to ask for it --
-  // so the same stream decodes on one attempt and is refused on the next. The
-  // caps come from the element, not from a list here, so they cannot drift from
-  // what the decoder in this chain declares.
+// The parser's output is pinned to the fields the decoder fixes on its own sink
+// pad. Without that pin av1parse keeps its default layout (alignment=tu, which
+// is what av1dec wants) and the term the hardware decoder needs
+// (alignment=frame) exists only if the negotiation happens to ask for it -- so
+// the same stream decodes on one attempt and is refused on the next. The caps
+// come from the element, not from a list here, so they cannot drift from what
+// the decoder in this chain declares.
+auto add_decode_tail(pipeline_builder& b,
+                     GstElement* head,
+                     const char* source_parser,
+                     const char* decoder,
+                     std::string& err) -> GstElement*
+{
+  GstElement* parser = b.add(source_parser, source_parser);
+  GstElement* dec = b.add(decoder, decoder);
+  GstElement* convert = b.add("videoconvert", nullptr);
+  GstElement* vcap = b.add("capsfilter", nullptr);
+  GstElement* sink = b.add("appsink", "dsink");
+  if (parser == nullptr || dec == nullptr || convert == nullptr
+      || vcap == nullptr || sink == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  b.set_caps(vcap, "caps", "video/x-raw,format=NV12");
+  b.set(sink, "sync", false);
+  b.set(sink, "max-buffers", 8);
+  b.set(sink, "drop", true);
+
+  if (!b.link(head, parser)) {
+    b.finish(err);
+    return nullptr;
+  }
+  const std::string caps = decoder_branch_caps(decoder);
+  if (!caps.empty()) {
+    GstElement* bcap = b.add("capsfilter", nullptr);
+    if (bcap == nullptr) {
+      b.finish(err);
+      return nullptr;
+    }
+    b.set_caps(bcap, "caps", caps.c_str());
+    if (!b.link(parser, bcap) || !b.link(bcap, dec)) {
+      b.finish(err);
+      return nullptr;
+    }
+  } else if (!b.link(parser, dec)) {
+    b.finish(err);
+    return nullptr;
+  }
+  if (!b.link(dec, convert) || !b.link(convert, vcap) || !b.link(vcap, sink)) {
+    b.finish(err);
+    return nullptr;
+  }
+  return sink;
+}
+}  // namespace
+
+// The string mirror of the decode templates, kept for tests that assert on the
+// description text. decoder_template()/decoder_es_template() are the product's
+// build path; pipeline_build_test holds them and these mirrors in step.
+auto decoder_template_string(codec /*in_codec*/,
+                             const char* source_parser,
+                             const char* decoder) -> std::string
+{
   const std::string caps = decoder_branch_caps(decoder);
   const std::string branch = caps.empty()
                                  ? std::string {" ! "} + decoder
                                  : " ! " + caps + " ! " + decoder;
   return std::format(
-      // tsparse requires explicit caps on its source.
       "appsrc name=dsrc is-live=true do-timestamp=true format=time "
       "block=false max-bytes=4194304 caps=video/mpegts,systemstream=true "
       "! tsparse set-timestamps=true alignment=7 "
       "! tsdemux name=d "
       "queue name=vqueue ! {}{} ! videoconvert ! video/x-raw,format=NV12 "
       "! appsink name=dsink sync=false max-buffers=8 drop=true "
-      // Everything that is not video is discarded through the funnel. `async=false`
-      // is REQUIRED, not cosmetic: a sink that never prerolls (because its pad
-      // never appears, or has not yet) keeps the whole pipeline in ASYNC state
-      // forever, which is indistinguishable from a hang: no errors, no frames.
       "funnel name=adrop ! fakesink sync=false async=false",
-      source_parser,
-      branch);
+      source_parser, branch);
 }
 
-auto decoder_es_template(codec in_codec,
-                         const char* source_parser,
-                         const char* decoder) -> std::string
+auto decoder_es_template_string(codec in_codec,
+                                const char* source_parser,
+                                const char* decoder) -> std::string
 {
-  // Standby enabled: the stage's one demux already produced these access units,
-  // so this pipeline starts at the parser. No tsparse (there is no TS to
-  // reassemble timestamps from) and no tsdemux (the pads it would route do not
-  // exist), which also removes the funnel that existed only to absorb them.
-  //
-  // `vqueue` stays, and stays FIRST: it is the pacing queue in front of the
-  // parser/decoder, and the demux-buffer probe counts what arrives at its sink
-  // pad — on this path, the AUs fed into the branch. The appsrc caps pin the
-  // media type from the declared source codec so the parser cannot be handed
-  // something else, but the stream-format is left open: the stage may publish
-  // byte-stream or length-prefixed AUs, and the parser converts either.
   const std::string caps = decoder_branch_caps(decoder);
   const std::string branch = caps.empty()
                                  ? std::string {" ! "} + decoder
@@ -462,6 +494,111 @@ auto decoder_es_template(codec in_codec,
       "! queue name=vqueue ! {}{} ! videoconvert ! video/x-raw,format=NV12 "
       "! appsink name=dsink sync=false max-buffers=8 drop=true",
       media, source_parser, branch);
+}
+
+auto decoder_template(codec /*in_codec*/,
+                      const char* source_parser,
+                      const char* decoder,
+                      std::string& err) -> GstElement*
+{
+  // The parse element is chosen from the source codec and the decoder from the
+  // same alternatives list required_elements() preflights (lib.h), so the
+  // runtime can never pick an element the preflight did not check.
+  //
+  // The demuxer is deliberately NOT linked to a branch: tsdemux src pads are
+  // dynamic, and any template link would attach whichever pad appears FIRST
+  // (the audio pad on this ingest) to the video branch. build_pipeline() routes
+  // the pads by caps instead; here `vqueue` is created and left unlinked.
+  pipeline_builder b;
+  GstElement* dsrc = b.add("appsrc", "dsrc");
+  GstElement* tsparse = b.add("tsparse", nullptr);
+  GstElement* demux = b.add("tsdemux", "d");
+  GstElement* vqueue = b.add("queue", "vqueue");
+  // Everything that is not video is discarded through the funnel. `async=false`
+  // on the sink is REQUIRED, not cosmetic: a fakesink that never prerolls keeps
+  // the whole pipeline in ASYNC forever, indistinguishable from a hang.
+  GstElement* adrop = b.add("funnel", "adrop");
+  GstElement* drop_sink = b.add("fakesink", nullptr);
+  if (dsrc == nullptr || tsparse == nullptr || demux == nullptr
+      || vqueue == nullptr || adrop == nullptr || drop_sink == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  // tsparse requires explicit caps on its source.
+  b.set_caps(dsrc, "caps", "video/mpegts,systemstream=true");
+  b.set(dsrc, "is-live", true);
+  b.set(dsrc, "do-timestamp", true);
+  b.set(dsrc, "format", "time");
+  b.set(dsrc, "block", false);
+  b.set(dsrc, "max-bytes", static_cast<guint64>(4194304));
+  b.set(tsparse, "set-timestamps", true);
+  b.set(tsparse, "alignment", 7);
+  b.set(drop_sink, "sync", false);
+  b.set(drop_sink, "async", false);
+
+  if (!b.link(dsrc, tsparse) || !b.link(tsparse, demux)) {
+    b.finish(err);
+    return nullptr;
+  }
+  if (!b.link(adrop, drop_sink)) {
+    b.finish(err);
+    return nullptr;
+  }
+  if (add_decode_tail(b, vqueue, source_parser, decoder, err) == nullptr) {
+    return nullptr;
+  }
+  return b.finish(err);
+}
+
+auto decoder_es_template(codec in_codec,
+                         const char* source_parser,
+                         const char* decoder,
+                         std::string& err) -> GstElement*
+{
+  // Standby enabled: the stage's one demux already produced these access units,
+  // so this pipeline starts at the parser. No tsparse (there is no TS to
+  // reassemble timestamps from) and no tsdemux (the pads it would route do not
+  // exist), which also removes the funnel that existed only to absorb them.
+  //
+  // `vqueue` stays, and stays FIRST: it is the pacing queue in front of the
+  // parser/decoder, and the demux-buffer probe counts what arrives at its sink
+  // pad — on this path, the AUs fed into the branch. The appsrc caps pin the
+  // media type from the declared source codec so the parser cannot be handed
+  // something else, but the stream-format is left open: the stage may publish
+  // byte-stream or length-prefixed AUs, and the parser converts either.
+  const char* media = "video/x-h264";
+  switch (in_codec) {
+    case codec::h265:
+      media = "video/x-h265";
+      break;
+    case codec::av1:
+      media = "video/x-av1";
+      break;
+    case codec::h264:
+    default:
+      break;
+  }
+  pipeline_builder b;
+  GstElement* dsrc = b.add("appsrc", "dsrc");
+  GstElement* vqueue = b.add("queue", "vqueue");
+  if (dsrc == nullptr || vqueue == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  b.set_caps(dsrc, "caps", media);
+  b.set(dsrc, "is-live", true);
+  b.set(dsrc, "do-timestamp", true);
+  b.set(dsrc, "format", "time");
+  b.set(dsrc, "block", false);
+  b.set(dsrc, "max-bytes", static_cast<guint64>(4194304));
+  if (!b.link(dsrc, vqueue)) {
+    b.finish(err);
+    return nullptr;
+  }
+  if (add_decode_tail(b, vqueue, source_parser, decoder, err) == nullptr) {
+    return nullptr;
+  }
+  return b.finish(err);
 }
 
 decoder::decoder(ts_ring& ring,
@@ -583,31 +720,27 @@ auto decoder::build_pipeline(std::string& err, const std::string& decoder_name)
     return false;
   }
 
-  const std::string tmpl = (m_es != nullptr)
-      ? decoder_es_template(m_in_codec, parser->c_str(), decoder_name.c_str())
-      : decoder_template(m_in_codec, parser->c_str(), decoder_name.c_str());
-  // Log the elements actually chosen and the exact pipeline. Every external factor
-  // has been checked (bytes, demuxer, plugins, GStreamer version, GPU, permissions)
-  // and the same template succeeds outside the receiver, so the remaining question
+  // Log the elements actually chosen and the intent. Every external factor has
+  // been checked (bytes, demuxer, plugins, GStreamer version, GPU, permissions)
+  // and the same chain succeeds outside the receiver, so the remaining question
   // is what THIS process builds and what it selects at runtime.
   fprintf(stderr, "[decoder] source codec=%s parser=%s decoder=%s\n",
           to_string(m_in_codec), parser->c_str(), decoder_name.c_str());
-  fprintf(stderr, "[decoder] pipeline: %s\n", tmpl.c_str());
-  GError* gerr = nullptr;
-  m_pipeline = gst_parse_launch(tmpl.c_str(), &gerr);
-  if (m_pipeline == nullptr || gerr != nullptr) {
-    err = (gerr != nullptr && gerr->message != nullptr) ? gerr->message
-                                                        : "gst_parse_launch";
-    if (gerr != nullptr) {
-      g_error_free(gerr);
-    }
+  std::string build_err;
+  m_pipeline = (m_es != nullptr)
+      ? decoder_es_template(m_in_codec, parser->c_str(), decoder_name.c_str(),
+                            build_err)
+      : decoder_template(m_in_codec, parser->c_str(), decoder_name.c_str(),
+                         build_err);
+  if (m_pipeline == nullptr) {
+    err = build_err.empty() ? "could not build decode pipeline" : build_err;
     destroy_pipeline();
     return false;
   }
 
-  // Link tsdemux's src pads by caps -- never by a bare `d.` request (see the
-  // template comment). The queue is created by the parse and left unlinked, which
-  // gst_parse_launch tolerates without error (verified on 1.28.6).
+  // Link tsdemux's src pads by caps -- never by a bare `d.` request. The `vqueue`
+  // branch head is created and left unlinked on purpose; tsdemux's pad-added
+  // signal is what joins it, so the media type (not pad order) picks the branch.
   //
   // In ES mode there is no demuxer at all: the stage's single demux already
   // happened, and the parser is linked statically in the template. Nothing here

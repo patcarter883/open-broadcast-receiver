@@ -89,6 +89,19 @@ expect_no_arg "unrecognised value keeps the deny" "--egress-allow-private" "${ar
 grep -q "is not 1/true/yes/on" <(env PATH="${stub_dir}:${PATH}" OBR_EGRESS_ALLOW_PRIVATE=yess "${ENTRYPOINT}" 2>&1 >/dev/null) \
   || { echo "FAIL: unrecognised value did not warn" >&2; fail=1; }
 
+# 4b. The standby slate is the /start body's decision, so the entrypoint must NOT
+# force --no-standby (the encoder's Session-pane toggle rides standby.enabled in
+# the body). It only adds --no-standby as an operator kill switch on OBR_STANDBY=0
+# or false, and never leaves --standby-slate in the argv.
+argv=$(run OBR_TOKEN=t --)
+expect_no_arg "hosted does not force the slate off" "--no-standby" "${argv}"
+argv=$(run OBR_TOKEN=t OBR_STANDBY=1 --)
+expect_no_arg "OBR_STANDBY=1 leaves the body in charge" "--no-standby" "${argv}"
+for v in 0 false FALSE off no; do
+  argv=$(run OBR_TOKEN=t OBR_STANDBY="${v}" --)
+  expect_arg "OBR_STANDBY=${v} is the kill switch" "--no-standby" "${argv}"
+done
+
 # 5. Explicit argv is honoured verbatim and the OBR_* mapping is not applied --
 #    the form the verification runs used to work around a discarding entrypoint.
 argv=$(run OBR_TOKEN=from-env -- --bind 127.0.0.1 --rist-port 6000 --egress-allow-private)

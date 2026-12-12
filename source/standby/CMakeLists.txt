@@ -60,6 +60,7 @@ target_compile_features(standby_lib PUBLIC cxx_std_20)
 # needs both the definition and the include path.
 target_link_libraries(standby_lib PUBLIC
     receiver_lib
+    pipeline_lib
     PkgConfig::gstreamer
     PkgConfig::gstreamer-app
 )

@@ -109,22 +109,27 @@ auto run_to_end(GstElement* pipeline, int timeout_s, std::string& err) -> bool
 }
 
 // A 3 s muxed fixture in the shape the product's encoder delivers: one aligned
-// MPEG-TS per buffer, keyframe every 10 frames (1 s).
-auto make_ts(const std::filesystem::path& path) -> bool
+// MPEG-TS per buffer, keyframe every 10 frames (1 s). The PIDs are parameters so
+// a second fixture can be built with DIFFERENT PIDs -- an encoder restart
+// re-describes the stream and tsdemux then announces replacement pads.
+auto make_ts(const std::filesystem::path& path, int vpid, int apid) -> bool
 {
   const int audio_frames = (48000 / 1024) * 3;  // ~3 s of 1024-sample buffers
+  // mpegtsmux takes each elementary stream on a requested pad named by its PID
+  // (sink_<pid>), which is the one way to pin the PIDs so the second fixture can
+  // differ from the first.
   const std::string desc = std::format(
+      "mpegtsmux name=m alignment=7 ! filesink location={} "
       "videotestsrc is-live=false num-buffers={} "
       "! video/x-raw,format=I420,width={},height={},framerate={}/1 "
       "! x264enc tune=zerolatency speed-preset=ultrafast key-int-max=10 "
-      "bitrate=400 ! h264parse config-interval=-1 "
-      "! mpegtsmux name=m alignment=7 "
+      "bitrate=400 ! h264parse config-interval=-1 ! m.sink_{} "
       "audiotestsrc is-live=false num-buffers={} wave=sine "
       "! audio/x-raw,rate=48000,channels=2 ! avenc_aac bitrate=64000 "
       "! aacparse ! audio/mpeg,mpegversion=4,stream-format=adts,parsed=true "
-      "! m. "
-      "m. ! filesink location={}",
-      k_frames, k_width, k_height, k_fps, audio_frames, path.string());
+      "! m.sink_{}",
+      path.string(), k_frames, k_width, k_height, k_fps, vpid, audio_frames,
+      apid);
   GError* perr = nullptr;
   GstElement* pipeline = gst_parse_launch(desc.c_str(), &perr);
   if (pipeline == nullptr) {
@@ -393,7 +398,7 @@ auto main() -> int
   std::filesystem::create_directories(dir, ec);
 
   const auto ts_path = dir / "fixture.ts";
-  if (!make_ts(ts_path)) {
+  if (!make_ts(ts_path, 0x100, 0x110)) {
     return 1;
   }
 
@@ -657,6 +662,91 @@ auto main() -> int
 
   sink.stop();
   feed.stop();
+
+  // ---- 6. an encoder restart re-describes the source with NEW PIDs --------
+  // A restart changes the elementary-stream PIDs, so tsdemux announces a
+  // REPLACEMENT pad. The branch must retire the dead pad and take the new one;
+  // if it does not, the live branch stays linked to a pad that will never carry
+  // another buffer and decoding freezes (this is the bug the decoder and fanout
+  // were fixed for; the stage carries the same pad-added handler).
+  {
+    const auto second_path = dir / "fixture-b.ts";
+    if (!make_ts(second_path, 0x200, 0x210)) {
+      return 1;
+    }
+    std::vector<std::uint8_t> b_bytes;
+    if (!read_file(second_path, b_bytes)) {
+      return 1;
+    }
+
+    es_ring v_ring {es_ring::size_for_bps(1500)};
+    es_ring a_ring {es_ring::size_for_bps(192)};
+    ts_ring r_ring {ts_ring::size_for_bandwidth(2000)};
+    const int v_con = v_ring.add_consumer();
+    const int a_con = a_ring.add_consumer();
+
+    collector restarted_sink {v_ring, v_con, a_ring, a_con};
+
+    standby::stage_config pid_cfg;
+    pid_cfg.in_codec = "h264";
+    pid_cfg.width = k_width;
+    pid_cfg.height = k_height;
+    pid_cfg.fps = k_fps;
+    pid_cfg.max_gap_ms = 4000;
+    pid_cfg.video_ring = &v_ring;
+    pid_cfg.audio_ring = &a_ring;
+    pid_cfg.input = &r_ring;
+
+    standby::stage pid_stage {[](const std::string& line) {
+      std::fprintf(stderr, "%s\n", line.c_str());
+    }};
+    expect(pid_stage.start(pid_cfg), "the restart stage starts");
+    restarted_sink.start();
+
+    // Play A once, then B once, then loop B: the second pass through B is the
+    // re-described stream and must keep the video AU count climbing.
+    std::atomic<bool> done {false};
+    std::thread source {[&] {
+      constexpr std::size_t k_chunk = 7 * 188;
+      const auto per_chunk =
+          std::chrono::nanoseconds((k_frames * k_frame_ns) / (ts_bytes.size()
+                                                             / k_chunk));
+      auto play = [&](const std::vector<std::uint8_t>& data) {
+        for (std::size_t pos = 0; pos + k_chunk <= data.size() && !done.load();
+             pos += k_chunk) {
+          r_ring.write(data.data() + pos, k_chunk);
+          std::this_thread::sleep_for(per_chunk);
+        }
+      };
+      play(ts_bytes);       // stream A, PIDs 0x100/0x110
+      play(b_bytes);        // stream B, PIDs 0x200/0x210 -- the restart
+      const std::size_t after_restart = restarted_sink.video_count();
+      // Loop B long enough to prove the branch is decoding the NEW pad.
+      const auto deadline = std::chrono::steady_clock::now() + 6s;
+      while (std::chrono::steady_clock::now() < deadline && !done.load()) {
+        play(b_bytes);
+      }
+      done.store(true);
+      (void)after_restart;
+    }};
+
+    expect(wait_for([&] { return restarted_sink.video_count() >= 5; }, 10s),
+           "stream A publishes AUs before the restart");
+    // The restart happened; AUs must keep arriving through stream B.
+    expect(wait_for([&] { return restarted_sink.video_count() >= 40; }, 20s),
+           "AUs keep arriving after the source re-describes with new PIDs");
+    done.store(true);
+    source.join();
+    {
+      const auto all = restarted_sink.video();
+      check_monotonic(all, "across the PID change");
+      expect(all.size() >= 40,
+             std::format("the stage decoded {} AUs across the restart",
+                         all.size()));
+    }
+    pid_stage.stop();
+    restarted_sink.stop();
+  }
 
   std::filesystem::remove_all(dir, ec);
   std::fprintf(stderr, g_failures == 0 ? "stage_test: PASS\n"

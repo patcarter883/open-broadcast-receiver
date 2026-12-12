@@ -27,6 +27,7 @@
 
 #include <gst/app/gstappsrc.h>
 
+#include "pipeline/pipeline_builder.h"
 #include "standby/es_looper.h"
 #include "standby/render.h"
 
@@ -126,7 +127,12 @@ auto build_description(es_frame_codec codec, bool slate) -> std::string
       "! audio/mpeg,mpegversion=4,stream-format=adts,parsed=true "
       "! capsfilter name=acap0 "
       "fakesink name=vsink sync=false async=false "
-      "fakesink name=asink sync=false async=false",
+      "fakesink name=asink sync=false async=false "
+      // A retired demux pad (a re-described source) is linked into these funnels
+      // so it keeps a peer that drains it. funnel sinks are request pads, so any
+      // number of stale pads can be handed here without a second fakesink.
+      "funnel name=vdrop ! fakesink name=vdropsink sync=false async=false "
+      "funnel name=adrop ! fakesink name=adropsink sync=false async=false",
       codec_parser(codec), parser_props(codec), caps);
   if (!slate) {
     return d;
@@ -146,6 +152,113 @@ auto build_description(es_frame_codec codec, bool slate) -> std::string
       slate_src_caps(codec), codec_parser(codec), parser_props(codec), caps);
   return d;
 }
+
+// Build the stage pipeline element-by-element, mirroring build_description().
+// Each link is explicit, so no parser can silently detach the video branch from
+// the demuxer (the failure class this migration removes). The demuxer is left
+// unlinked: on_demux_pad_added routes its pads by caps. `err` is set on failure.
+auto build_graph(pipeline_builder& b, es_frame_codec codec, bool slate,
+                 std::string& err) -> bool
+{
+  const std::string caps = video_caps(codec);
+  auto add_appsrc_n = [&](const char* name, const char* src_caps,
+                          bool do_timestamp) {
+    GstElement* src = b.add("appsrc", name);
+    if (src != nullptr) {
+      b.set(src, "is-live", true);
+      if (do_timestamp) {
+        b.set(src, "do-timestamp", true);
+      }
+      b.set(src, "format", "time");
+      b.set(src, "block", false);
+      b.set(src, "max-bytes", static_cast<guint64>(4194304));
+      b.set_caps(src, "caps", src_caps);
+    }
+    return src;
+  };
+  GstElement* dsrc =
+      add_appsrc_n("dsrc", "video/mpegts,systemstream=true", true);
+  GstElement* tsparse = b.add("tsparse", nullptr);
+  GstElement* demux = b.add("tsdemux", "d");
+  GstElement* vq = b.add("queue", "vq");
+  GstElement* vparser = b.add(codec_parser(codec), nullptr);
+  GstElement* vcaps = b.add("capsfilter", nullptr);
+  GstElement* vcap0 = b.add("capsfilter", "vcap0");
+  GstElement* aq = b.add("queue", "aq");
+  GstElement* aparse = b.add("aacparse", nullptr);
+  GstElement* acaps = b.add("capsfilter", nullptr);
+  GstElement* acap0 = b.add("capsfilter", "acap0");
+  GstElement* vsink = b.add("fakesink", "vsink");
+  GstElement* asink = b.add("fakesink", "asink");
+  GstElement* vdrop = b.add("funnel", "vdrop");
+  GstElement* vdropsink = b.add("fakesink", "vdropsink");
+  GstElement* adrop = b.add("funnel", "adrop");
+  GstElement* adropsink = b.add("fakesink", "adropsink");
+  if (dsrc == nullptr || tsparse == nullptr || demux == nullptr
+      || vq == nullptr || vparser == nullptr || vcaps == nullptr
+      || vcap0 == nullptr || aq == nullptr || aparse == nullptr
+      || acaps == nullptr || acap0 == nullptr || vsink == nullptr
+      || asink == nullptr || vdrop == nullptr || vdropsink == nullptr
+      || adrop == nullptr || adropsink == nullptr) {
+    b.finish(err);
+    return false;
+  }
+  b.set(tsparse, "set-timestamps", true);
+  b.set(tsparse, "alignment", 7);
+  if (codec != es_frame_codec::av1) {
+    b.set(vparser, "config-interval", -1);
+  }
+  b.set_caps(vcaps, "caps", caps.c_str());
+  b.set_caps(acaps, "caps",
+             "audio/mpeg,mpegversion=4,stream-format=adts,parsed=true");
+  for (GstElement* sink : {vsink, asink, vdropsink, adropsink}) {
+    b.set(sink, "sync", false);
+    b.set(sink, "async", false);
+  }
+
+  // dsrc -> tsparse -> d, then the two static branches. d is left unlinked.
+  bool ok = b.link(dsrc, tsparse) && b.link(tsparse, demux)
+      && b.link(vq, vparser) && b.link(vparser, vcaps) && b.link(vcaps, vcap0)
+      && b.link(aq, aparse) && b.link(aparse, acaps) && b.link(acaps, acap0)
+      && b.link(vdrop, vdropsink) && b.link(adrop, adropsink);
+  if (!ok) {
+    b.finish(err);
+    return false;
+  }
+  if (!slate) {
+    return true;
+  }
+  GstElement* svsrc = add_appsrc_n("svsrc", slate_src_caps(codec), false);
+  GstElement* sparser = b.add(codec_parser(codec), nullptr);
+  GstElement* svcaps = b.add("capsfilter", nullptr);
+  GstElement* vcap1 = b.add("capsfilter", "vcap1");
+  GstElement* sasrc = add_appsrc_n(
+      "sasrc", "audio/mpeg,mpegversion=4,stream-format=adts,parsed=true",
+      false);
+  GstElement* saparse = b.add("aacparse", nullptr);
+  GstElement* sacaps = b.add("capsfilter", nullptr);
+  GstElement* acap1 = b.add("capsfilter", "acap1");
+  if (svsrc == nullptr || sparser == nullptr || svcaps == nullptr
+      || vcap1 == nullptr || sasrc == nullptr || saparse == nullptr
+      || sacaps == nullptr || acap1 == nullptr) {
+    b.finish(err);
+    return false;
+  }
+  if (codec != es_frame_codec::av1) {
+    b.set(sparser, "config-interval", -1);
+  }
+  b.set_caps(svcaps, "caps", caps.c_str());
+  b.set_caps(sacaps, "caps",
+             "audio/mpeg,mpegversion=4,stream-format=adts,parsed=true");
+  if (!b.link(svsrc, sparser) || !b.link(sparser, svcaps)
+      || !b.link(svcaps, vcap1) || !b.link(sasrc, saparse)
+      || !b.link(saparse, sacaps) || !b.link(sacaps, acap1)) {
+    b.finish(err);
+    return false;
+  }
+  return true;
+}
+
 }  // namespace
 
 // adts_looper — the audio half of the slate.
@@ -412,21 +525,25 @@ auto stage::build(std::string& err) -> bool
 {
   m_description = build_description(m_codec, !m_cfg.slate_video_es.empty());
 
-  GError* gerr = nullptr;
-  m_pipeline = gst_parse_launch(m_description.c_str(), &gerr);
-  if (gerr != nullptr) {
-    note(std::format("pipeline warning: {}", gerr->message));
-    g_error_free(gerr);
+  std::string build_err;
+  {
+    pipeline_builder b;
+    if (build_graph(b, m_codec, !m_cfg.slate_video_es.empty(), build_err)) {
+      m_pipeline = b.finish(build_err);
+    } else {
+      m_pipeline = nullptr;
+    }
   }
   if (m_pipeline == nullptr) {
-    err = "gst_parse_launch returned no pipeline";
+    err = build_err.empty() ? "could not build the stage pipeline" : build_err;
     return false;
   }
 
   const char* const names[] = {"dsrc",  "d",     "vq",    "aq",   "vcap0",
-                               "acap0", "vsink", "asink"};
+                               "acap0", "vsink", "asink", "vdrop", "adrop"};
   GstElement** slots[] = {&m_dsrc,    &m_demux,  &m_vqueue, &m_aqueue,
-                          &m_vcap0,  &m_acap0, &m_vsink,  &m_asink};
+                          &m_vcap0,  &m_acap0, &m_vsink,  &m_asink,
+                          &m_vdrop,  &m_adrop};
   for (std::size_t i = 0; i < std::size(names); ++i) {
     *slots[i] = gst_bin_get_by_name(GST_BIN(m_pipeline), names[i]);
     if (*slots[i] == nullptr) {
@@ -525,9 +642,22 @@ auto stage::destroy() -> void
     *s = selector {};
   }
 
+  {
+    std::lock_guard<std::mutex> guard(m_pad_mutex);
+    if (m_video_pad != nullptr) {
+      gst_object_unref(m_video_pad);
+      m_video_pad = nullptr;
+    }
+    if (m_audio_pad != nullptr) {
+      gst_object_unref(m_audio_pad);
+      m_audio_pad = nullptr;
+    }
+  }
+
   for (GstElement** e :
        {&m_dsrc, &m_demux, &m_vqueue, &m_aqueue, &m_vcap0, &m_acap0, &m_vcap1,
-        &m_acap1, &m_vslate_appsrc, &m_aslate_appsrc, &m_vsink, &m_asink}) {
+        &m_acap1, &m_vslate_appsrc, &m_aslate_appsrc, &m_vsink, &m_asink,
+        &m_vdrop, &m_adrop}) {
     if (*e != nullptr) {
       gst_object_unref(*e);
       *e = nullptr;
@@ -572,12 +702,52 @@ auto stage::link_demux_pad(GstPad* pad) -> void
   if (queue == nullptr) {
     return;  // subtitles, data, anything else: not this stage's media
   }
+  const bool video = queue == m_vqueue;
+  std::lock_guard<std::mutex> guard(m_pad_mutex);
+  GstPad*& held = video ? m_video_pad : m_audio_pad;
+  GstElement* drop = video ? m_vdrop : m_adrop;
   GstPad* sink = gst_element_get_static_pad(queue, "sink");
   if (sink == nullptr) {
     return;
   }
+  // A re-describing source (an encoder restart changes its PIDs, so tsdemux
+  // announces a REPLACEMENT pad) would otherwise leave the branch holding the
+  // dead pad: `!is_linked` is false, so the live replacement is silently
+  // dropped and the branch freezes while demux keeps announcing new pads. Retire
+  // the stale pad (unlink, sink into the drop funnel) and hand the branch to the
+  // newest pad instead.
+  if (held != pad && gst_pad_is_linked(sink) && held != nullptr) {
+    GstPad* peer = gst_pad_get_peer(held);
+    const bool holds_ours = peer == sink;
+    if (peer != nullptr) {
+      gst_object_unref(peer);
+    }
+    if (holds_ours) {
+      gst_pad_unlink(held, sink);
+      if (drop != nullptr) {
+        GstPad* fsink = gst_element_request_pad_simple(drop, "sink_%u");
+        if (fsink != nullptr) {
+          gst_pad_link(held, fsink);
+          gst_object_unref(fsink);
+        }
+      }
+      note(std::format("stage: source re-described; retired demux pad {}",
+                       GST_PAD_NAME(held) != nullptr ? GST_PAD_NAME(held) : "?"));
+      gst_object_unref(held);
+      held = nullptr;
+    }
+  }
   if (!gst_pad_is_linked(sink) && gst_pad_link(pad, sink) == GST_PAD_LINK_OK) {
     note("stage: routed a demux pad to its branch");
+  } else if (held != pad) {
+    gst_object_unref(sink);
+    return;
+  }
+  if (held != pad) {
+    if (held != nullptr) {
+      gst_object_unref(held);
+    }
+    held = GST_PAD(gst_object_ref(pad));
   }
   gst_object_unref(sink);
 }

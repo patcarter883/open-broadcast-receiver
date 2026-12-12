@@ -522,11 +522,28 @@ private:
 // segments into (hls_spool_dir below); it is ignored by every other proto and
 // an empty one yields an empty template, because a segmenter with nowhere to
 // write cannot be built.
+// Build an output pipeline element-by-element (see output.cpp). `es` selects
+// the standby-enabled shape; `hls_dir` is the per-output spool directory the
+// hls shapes segment into. Returns the assembled pipeline (the caller owns it)
+// or nullptr with `err` set. The sink is created unconfigured (name=osink); its
+// connect properties are set by the caller, so nothing secret is ever part of
+// the graph.
 auto output_template(output_proto proto,
                      const transcode_config& transcode,
                      const char* encoder,
-                     const es_input_spec& es = {},
-                     const std::string& hls_dir = {}) -> std::string;
+                     const es_input_spec& es,
+                     const std::string& hls_dir,
+                     std::string& err) -> GstElement*;
+
+// The string form of the same shapes, retained for tests that reason about the
+// description text (the audio-framing contract, "no demuxer of its own", ...).
+// output_template() is the product's build path; pipeline_build_test holds this
+// mirror and the builder in step.
+auto output_template_string(output_proto proto,
+                            const transcode_config& transcode,
+                            const char* encoder,
+                            const es_input_spec& es = {},
+                            const std::string& hls_dir = {}) -> std::string;
 
 // The spool directory of an hls output:
 // <temp_directory_path>/obr-hls/<output id>. Ephemeral by design — it holds the
