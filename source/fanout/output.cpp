@@ -567,6 +567,26 @@ auto add_drop_funnel(pipeline_builder& b) -> bool
 // The video tail shared by transcode outputs: head -> queue -> [vapostproc ->
 // size] -> NV12 pin -> encoder -> parser(config-interval=-1) -> mux_caps.
 // Returns the tail capsfilter (whose src the caller links into the muxer).
+// The capsfilter between the parser and the muxer must state the stream-format
+// the MUXER accepts, and the two muxer families disagree: flvmux/eflvmux take
+// the sample-entry form (h264 `avc`, h265 `hvc1`) and mpegtsmux -- the srt,
+// rist and hls carrier, directly or proxied by splitmuxsink -- takes
+// `byte-stream`. Pinning one format for every carrier left the MPEG-TS outputs
+// unlinkable at build time ("no common format"), so an hls output failed before
+// a single segment was written and retried forever. params: alignment and
+// profile are stated too, because two encoder defaults depend on the profile.
+auto transcode_video_caps(transcode_target target, bool mpegts) -> const char*
+{
+  if (target == transcode_target::h265) {
+    return mpegts
+        ? "video/x-h265,stream-format=byte-stream,alignment=au,profile=main"
+        : "video/x-h265,stream-format=hvc1,alignment=au,profile=main";
+  }
+  return mpegts
+      ? "video/x-h264,stream-format=byte-stream,alignment=au,profile=high"
+      : "video/x-h264,stream-format=avc,alignment=au,profile=high";
+}
+
 auto add_transcode_video(pipeline_builder& b,
                          GstElement* head,
                          const transcode_config& transcode,
@@ -878,7 +898,6 @@ auto output_template_string(output_proto proto,
   switch (proto) {
     case output_proto::rtmp:
     case output_proto::rtmps: {
-      const bool hevc = transcode.target == transcode_target::h265;
       const char* mux = transcode_muxer(proto, transcode.target);
       // The profile is stated in caps, not a property: the VA encoders expose no
       // profile property at all (vah264enc's and vah265enc's GStreamer property
@@ -889,9 +908,8 @@ auto output_template_string(output_proto proto,
       // against a profile that may not have permitted them. h264 asks for high
       // (the superset, and what YouTube accepts); h265 asks for main, the
       // interoperable choice for HEVC.
-      const std::string vcaps = hevc
-          ? "video/x-h265,stream-format=hvc1,alignment=au,profile=main"
-          : "video/x-h264,stream-format=avc,alignment=au,profile=high";
+      const std::string vcaps =
+          transcode_video_caps(transcode.target, /*mpegts=*/false);
       // Standby enabled: the encode chain is identical; only the audio source
       // changes. The per-output tsdemux is gone because the stage already
       // parsed the audio AUs and publishes them into the audio es_ring, and
@@ -950,7 +968,7 @@ auto output_template_string(output_proto proto,
       const char* custom = transcode.target == transcode_target::av1
           ? " enable-custom-mappings=true" : "";
       return std::format(
-          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 "
+          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 ! {} "
           "! mpegtsmux alignment=7{} "
           "! srtsink name=osink wait-for-connection=false",
           k_appsrc,
@@ -958,19 +976,21 @@ auto output_template_string(output_proto proto,
           k_raw_nv12,
           enc,
           parse,
+          transcode_video_caps(transcode.target, /*mpegts=*/true),
           custom);
     }
     case output_proto::rist: {
       const char* custom = transcode.target == transcode_target::av1
           ? " enable-custom-mappings=true" : "";
       return std::format(
-          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 "
+          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 ! {} "
           "! mpegtsmux alignment=7{} ! ristsink name=osink",
           k_appsrc,
           scale,
           k_raw_nv12,
           enc,
           parse,
+          transcode_video_caps(transcode.target, /*mpegts=*/true),
           custom);
     }
     case output_proto::hls: {
@@ -993,9 +1013,10 @@ auto output_template_string(output_proto proto,
                 "! tsdemux name=ad "
               + rtmp_audio_branch(true);
       return std::format(
-          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 "
+          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 ! {} "
           "! hsink.video {}{}",
-          k_appsrc, scale, k_raw_nv12, enc, parse, audio,
+          k_appsrc, scale, k_raw_nv12, enc, parse,
+          transcode_video_caps(transcode.target, /*mpegts=*/true), audio,
           hls_segmenter(hls_dir));
     }
   }
@@ -1231,9 +1252,6 @@ auto output_template(output_proto proto,
   // ---- Transcode ---------------------------------------------------------
   const char* enc = encoder != nullptr ? encoder : "";
   const char* parser = transcode_target_parser(transcode.target);
-  const char* vcaps = transcode.target == transcode_target::h265
-      ? "video/x-h265,stream-format=hvc1,alignment=au,profile=main"
-      : "video/x-h264,stream-format=avc,alignment=au,profile=high";
 
   switch (proto) {
     case output_proto::rtmp:
@@ -1244,8 +1262,9 @@ auto output_template(output_proto proto,
         b.finish(err);
         return nullptr;
       }
-      GstElement* tail =
-          add_transcode_video(b, osrc, transcode, enc, parser, vcaps, err);
+      GstElement* tail = add_transcode_video(
+          b, osrc, transcode, enc, parser,
+          transcode_video_caps(transcode.target, /*mpegts=*/false), err);
       GstElement* mux = b.add(mux_name, "mux");
       GstElement* sink = b.add("rtmp2sink", "osink");
       if (tail == nullptr || mux == nullptr || sink == nullptr) {
@@ -1297,8 +1316,9 @@ auto output_template(output_proto proto,
         b.finish(err);
         return nullptr;
       }
-      GstElement* tail =
-          add_transcode_video(b, osrc, transcode, enc, parser, vcaps, err);
+      GstElement* tail = add_transcode_video(
+          b, osrc, transcode, enc, parser,
+          transcode_video_caps(transcode.target, /*mpegts=*/true), err);
       GstElement* mux = b.add("mpegtsmux", nullptr);
       GstElement* sink = b.add(proto == output_proto::srt ? "srtsink"
                                                          : "ristsink",
@@ -1326,8 +1346,9 @@ auto output_template(output_proto proto,
         b.finish(err);
         return nullptr;
       }
-      GstElement* tail =
-          add_transcode_video(b, osrc, transcode, enc, parser, vcaps, err);
+      GstElement* tail = add_transcode_video(
+          b, osrc, transcode, enc, parser,
+          transcode_video_caps(transcode.target, /*mpegts=*/true), err);
       GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
       if (tail == nullptr || hsink == nullptr
           || !b.link_into_request(tail, hsink, {"video"})) {
@@ -3169,6 +3190,31 @@ auto output::set_video_caps(std::size_t frame_bytes,
   }
   gst_app_src_set_caps(GST_APP_SRC(m_appsrc), caps);
   gst_caps_unref(caps);
+
+  // splitmuxsink cuts an hls fragment only on a keyframe, so an hls transcode
+  // with no operator GOP segments to whatever interval the encoder defaults to
+  // (measured ~5 s against the 2 s target). One keyframe per segment makes the
+  // cut land where the segmenter asks. This is the first point where the
+  // stream's own frame rate is known, so the frame count is derived here; an
+  // operator GOP is left untouched (main.cpp warns if it does not divide the
+  // segment). A source that reports no timing (0/1) falls back to 30 fps, the
+  // rate this product publishes.
+  if (m_cfg.type == output_proto::hls && m_cfg.transcode.gop == 0)
+  {
+    GstElement* venc = gst_bin_get_by_name(GST_BIN(m_pipeline), "venc");
+    if (venc != nullptr)
+    {
+      if (has_property(venc, "key-int-max"))
+      {
+        const int fps = (meta.fps_n > 0 && meta.fps_d > 0)
+            ? static_cast<int>((meta.fps_n + meta.fps_d - 1) / meta.fps_d)
+            : 30;
+        g_object_set(venc, "key-int-max", static_cast<guint>(fps * 2),
+                     nullptr);
+      }
+      gst_object_unref(venc);
+    }
+  }
 
   // The cap is now known in frames, so it can be expressed in frames: the
   // buffer holds appsrc_cap::k_frame_span of them whatever the resolution.

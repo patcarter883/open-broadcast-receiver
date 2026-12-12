@@ -350,8 +350,9 @@ auto main() -> int
     expect(has(tr_h264, "video/x-raw,format=NV12 ! vah264enc name=venc"),
            "hls transcode h264 pins the encoder input to NV12");
     expect(has(tr_h264, "vah264enc name=venc ! h264parse config-interval=-1 "
-                        "! hsink.video"),
-           "hls transcode h264 re-parses into the segmenter");
+                        "! video/x-h264,stream-format=byte-stream"),
+           "hls transcode h264 re-parses into byte-stream for mpegtsmux");
+    expect(has(tr_h264, "! hsink.video"), "hls transcode h264 ends at hsink");
     expect(has(tr_h264, "tsdemux name=ad") && has(tr_h264, "avdec_aac")
                && has(tr_h264, "avenc_aac"),
            "hls transcode re-encodes the ts_ring audio into the segmenter");
@@ -362,8 +363,8 @@ auto main() -> int
         output_proto::hls, h265, "vah265enc", {}, spool);
     std::printf("hls transcode h265: %s\n", tr_h265.c_str());
     expect(has(tr_h265, "vah265enc name=venc ! h265parse config-interval=-1 "
-                        "! hsink.video"),
-           "hls transcode h265 stays HEVC");
+                        "! video/x-h265,stream-format=byte-stream"),
+           "hls transcode h265 stays HEVC in byte-stream");
     expect(!has(tr_h265, "h264parse"), "hls transcode h265 never uses h264parse");
     expect(has(tr_h265, segmenter), "hls transcode h265 ends in the segmenter");
     expect(parses(tr_h265), "hls transcode h265 template parses");
