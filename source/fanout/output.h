@@ -331,6 +331,12 @@ private:
   // false when the attempt should end (stopping, a stalled sink, or a connect
   // that never reached publish).
   auto wait_appsrc_drain(guint64 cap) -> bool;
+  // Advance the stall clock: armed at the cap, restarted on publish progress,
+  // retired below cap/8. Caller holds m_feed_mutex.
+  auto update_pin(guint64 level, guint64 cap) -> void;
+  // Turn a pin duration into a verdict, logging and setting last_error on a
+  // stall or an unestablished publish. Returns false when the attempt must end.
+  auto judge_drain(std::chrono::milliseconds held) -> bool;
   // The encoder target this attempt should run at right now: the bootstrap rate
   // until publish is confirmed, the measured-link target afterwards.
   [[nodiscard]] auto current_target_kbps() const -> int;
@@ -482,6 +488,14 @@ private:
   // probe on its src pad) so backpressure is the pipeline's own pace.
   std::mutex m_feed_mutex;
   std::condition_variable m_feed_cv;
+  // When the transit buffer first pinned at its cap with no publish progress.
+  // Persisted across wait_appsrc_drain calls on purpose: a slow sink keeps the
+  // level at the cap while still draining, and a wedged one oscillates around
+  // it, so the clock is restarted on ANY published byte (m_pin_bytes tracks the
+  // counter it last saw) and retired only once the queue drains below cap/8.
+  // Both fields are guarded by m_feed_mutex.
+  std::chrono::steady_clock::time_point m_pin_since {};
+  std::uint64_t m_pin_bytes {0};
 
   // Raw-frame read buffer for the frame_ring cursor (capacity()-sized; the
   // ring insists a read destination hold a whole frame). Sized once in start().

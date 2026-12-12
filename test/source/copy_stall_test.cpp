@@ -179,6 +179,14 @@ private:
       return;
     }
     m_client_fd = accepted;
+    // The stalled leg is this relay's client socket, the one rtmp2sink writes
+    // into. Leave it autotuned (up to tens of MB on loopback) and the sink's
+    // sends never block: it drains the 4 MB appsrc into the kernel window and
+    // the appsrc oscillates instead of sustaining the pin the watchdog must
+    // catch. Pinning a few hundred KB lets the handshake through but blocks the
+    // media send within a second, so the queue pins deterministically.
+    int rcvbuf = 128 * 1024;
+    ::setsockopt(m_client_fd, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof rcvbuf);
     m_upstream_fd = connect_loopback(m_upstream_port);
     if (m_upstream_fd < 0) {
       return;

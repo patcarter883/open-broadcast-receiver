@@ -2185,6 +2185,10 @@ auto output::run_once() -> bool
   // a rebuild exactly as they do to a fresh session.
   m_publish_confirmed.store(false, std::memory_order_release);
   m_sink_in.store(0, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> guard(m_feed_mutex);
+    m_pin_since = {};
+  }
 
   std::string err;
   if (!build_pipeline(err)) {
@@ -3003,48 +3007,117 @@ auto output::appsrc_drained(GstPad* /*pad*/, GstPadProbeInfo* /*info*/,
 auto output::gate_copy_appsrc() -> bool
 {
   const guint64 cap = gst_app_src_get_max_bytes(GST_APP_SRC(m_appsrc));
-  if (gst_app_src_get_current_level_bytes(GST_APP_SRC(m_appsrc)) < cap) {
+  const guint64 level =
+      gst_app_src_get_current_level_bytes(GST_APP_SRC(m_appsrc));
+
+  // Audit the stall clock on EVERY call, not only when the level is at the cap:
+  // a wedged sink oscillates the queue between the cap and an intermediate
+  // level (the transport's socket buffers absorb a slab, then block), so the
+  // gate is often re-entered below the cap.
+  std::chrono::milliseconds held {0};
+  {
+    std::lock_guard<std::mutex> guard(m_feed_mutex);
+    update_pin(level, cap);
+    if (m_pin_since != std::chrono::steady_clock::time_point {}) {
+      held = std::chrono::duration_cast<std::chrono::milliseconds>(
+          std::chrono::steady_clock::now() - m_pin_since);
+    }
+  }
+  if (!judge_drain(held)) {
+    return false;  // stalled sink or a connect that never published
+  }
+  if (level < cap) {
     return true;
   }
   return wait_appsrc_drain(cap);
 }
 
+auto output::update_pin(guint64 level, guint64 cap) -> void
+{
+  // A sink that is merely slow sits at the cap continuously while still taking
+  // bytes: the appsrc fills faster than a rate-limited destination drains it,
+  // but the destination never truly wedges. Adventure on the level alone would
+  // rebuild that healthy output every stall window. The only signal that
+  // separates a slow sink from a dead one is publish progress: a wedged sink
+  // stops pulling from the muxer, so the published-byte counter freezes, while
+  // a slow one keeps advancing it. So the clock measures time at the cap with
+  // NO publish progress, and any byte published restarts it.
+  const auto now = std::chrono::steady_clock::now();
+  const std::uint64_t published =
+      m_bytes_published.load(std::memory_order_relaxed);
+  const guint64 low_water = cap / 8;
+
+  if (m_pin_since == std::chrono::steady_clock::time_point {}) {
+    // Arm only when the queue is actually at its cap: an idle feed (no media)
+    // must never look like a stall.
+    if (level >= cap) {
+      m_pin_since = now;
+      m_pin_bytes = published;
+    }
+    return;
+  }
+  // Armed. Publish progress proves the sink is alive even at the cap: restart
+  // the clock and keep the pin.
+  if (published != m_pin_bytes) {
+    m_pin_since = now;
+    m_pin_bytes = published;
+    return;
+  }
+  // No progress: retire the pin only once the queue has drained well below the
+  // cap (the sink caught up), otherwise let the clock accrue.
+  if (level < low_water) {
+    m_pin_since = {};
+  }
+}
+
+auto output::judge_drain(std::chrono::milliseconds held) -> bool
+{
+  switch (classify_drain_hold(
+      held, m_publish_confirmed.load(std::memory_order_acquire)))
+  {
+    case drain_verdict::keep_waiting:
+      return true;
+    case drain_verdict::stalled:
+      set_last_error("output sink stalled");
+      log(std::format(
+          "sink stalled: transit buffer pinned for {} ms while publishing; "
+          "rebuilding the output\n",
+          held.count()));
+      return false;
+    case drain_verdict::publish_not_established:
+      // Distinct from a stall: nothing has been published on this attempt, so
+      // the sink never drained the handshake, and calling it a stall would
+      // hide that the connect itself failed.
+      set_last_error("output publish did not establish");
+      log(std::format(
+          "no publish: transit buffer pinned for {} ms (connect window {} ms); "
+          "rebuilding the output\n",
+          held.count(),
+          std::chrono::duration_cast<std::chrono::milliseconds>(
+              output_timing::connect_timeout)
+              .count()));
+      return false;
+  }
+  return true;
+}
+
 auto output::wait_appsrc_drain(guint64 cap) -> bool
 {
   std::unique_lock<std::mutex> lock(m_feed_mutex);
-  const auto started = std::chrono::steady_clock::now();
-  while (!m_stopping.load(std::memory_order_acquire)
-         && gst_app_src_get_current_level_bytes(GST_APP_SRC(m_appsrc)) >= cap)
-  {
-    const auto held = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started);
-    switch (classify_drain_hold(
-        held, m_publish_confirmed.load(std::memory_order_acquire)))
-    {
-      case drain_verdict::keep_waiting:
-        break;
-      case drain_verdict::stalled:
-        lock.unlock();
-        set_last_error("output sink stalled");
-        log(std::format(
-            "sink stalled: transit buffer pinned for {} ms while publishing; "
-            "rebuilding the output\n",
-            held.count()));
-        return false;
-      case drain_verdict::publish_not_established:
-        lock.unlock();
-        // Distinct from a stall: nothing has been published on this attempt, so
-        // the sink never drained the handshake, and calling it a stall would
-        // hide that the connect itself failed.
-        set_last_error("output publish did not establish");
-        log(std::format(
-            "no publish: transit buffer pinned for {} ms (connect window {} ms); "
-            "rebuilding the output\n",
-            held.count(),
-            std::chrono::duration_cast<std::chrono::milliseconds>(
-                output_timing::connect_timeout)
-                .count()));
-        return false;
+  while (!m_stopping.load(std::memory_order_acquire)) {
+    const guint64 level =
+        gst_app_src_get_current_level_bytes(GST_APP_SRC(m_appsrc));
+    update_pin(level, cap);
+    const auto held = m_pin_since != std::chrono::steady_clock::time_point {}
+        ? std::chrono::duration_cast<std::chrono::milliseconds>(
+              std::chrono::steady_clock::now() - m_pin_since)
+        : std::chrono::milliseconds {0};
+    if (!judge_drain(held)) {
+      lock.unlock();
+      return false;
+    }
+    if (level < cap) {
+      return !m_stopping.load(std::memory_order_acquire);
     }
     m_feed_cv.wait_for(lock, std::chrono::milliseconds(50));
     // Keep audio flowing while we hold for video to drain: the muxer may be
