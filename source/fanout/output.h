@@ -399,6 +399,9 @@ private:
   std::string m_hls_spool;
   GstElement* m_appsrc = nullptr;        // video appsrc ("osrc")
   GstElement* m_audio_appsrc = nullptr;  // transcode audio appsrc ("asrc")
+  // Transcode outputs only: the encoder the graph created ("venc"), cached from
+  // build so retuning and probe attachment need no by-name lookup. Owns a ref.
+  GstElement* m_encoder = nullptr;
   GstBus* m_bus = nullptr;
 
   std::atomic<run_state> m_state {run_state::starting};
@@ -527,13 +530,16 @@ private:
 // hls shapes segment into. Returns the assembled pipeline (the caller owns it)
 // or nullptr with `err` set. The sink is created unconfigured (name=osink); its
 // connect properties are set by the caller, so nothing secret is ever part of
-// the graph.
+// the graph. `out_encoder`, when non-null, receives the transcode encoder the
+// graph created (nullptr for copy/es shapes), so the caller can retune it or
+// attach probes without a by-name lookup.
 auto output_template(output_proto proto,
                      const transcode_config& transcode,
                      const char* encoder,
                      const es_input_spec& es,
                      const std::string& hls_dir,
-                     std::string& err) -> GstElement*;
+                     std::string& err,
+                     GstElement** out_encoder = nullptr) -> GstElement*;
 
 // The string form of the same shapes, retained for tests that reason about the
 // description text (the audio-framing contract, "no demuxer of its own", ...).

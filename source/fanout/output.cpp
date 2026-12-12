@@ -311,28 +311,24 @@ auto output::apply_encoder_bitrate(int target_kbps) -> void
   // The pipeline belongs to the worker thread; take a reference under the same
   // mutex pipeline() uses, then touch the encoder outside it. If no attempt is
   // live, the value is picked up by the next build's target computation.
-  GstElement* pipe = nullptr;
+  GstElement* venc = nullptr;
   {
     std::lock_guard<std::mutex> guard(m_pipe_mutex);
-    if (m_pipeline != nullptr) {
-      pipe = GST_ELEMENT(gst_object_ref(m_pipeline));
+    if (m_pipeline != nullptr && m_encoder != nullptr) {
+      venc = GST_ELEMENT(gst_object_ref(m_encoder));
     }
   }
-  if (pipe != nullptr) {
-    GstElement* venc = gst_bin_get_by_name(GST_BIN(pipe), "venc");
-    if (venc != nullptr) {
-      if (has_property(venc, "bitrate")) {
-        g_object_set(venc, "bitrate", static_cast<gint>(target_kbps), nullptr);
-        m_applied_bitrate_kbps.store(target_kbps, std::memory_order_relaxed);
-        log(std::format(
-            "bitrate {} -> {} kbps (link measured {} kbps, portal {} kbps)\n",
-            applied, target_kbps,
-            m_measured_link_kbps.load(std::memory_order_relaxed),
-            m_cfg.transcode.bitrate_kbps));
-      }
-      gst_object_unref(venc);
+  if (venc != nullptr) {
+    if (has_property(venc, "bitrate")) {
+      g_object_set(venc, "bitrate", static_cast<gint>(target_kbps), nullptr);
+      m_applied_bitrate_kbps.store(target_kbps, std::memory_order_relaxed);
+      log(std::format(
+          "bitrate {} -> {} kbps (link measured {} kbps, portal {} kbps)\n",
+          applied, target_kbps,
+          m_measured_link_kbps.load(std::memory_order_relaxed),
+          m_cfg.transcode.bitrate_kbps));
     }
-    gst_object_unref(pipe);
+    gst_object_unref(venc);
   }
 }
 
@@ -593,7 +589,8 @@ auto add_transcode_video(pipeline_builder& b,
                          const char* encoder,
                          const char* parser,
                          const char* mux_caps,
-                         std::string& err) -> GstElement*
+                         std::string& err,
+                         GstElement** out_encoder) -> GstElement*
 {
   GstElement* queue = b.add("queue", nullptr);
   GstElement* enc = b.add(encoder, "venc");
@@ -603,6 +600,12 @@ auto add_transcode_video(pipeline_builder& b,
       || tail == nullptr) {
     b.finish(err);
     return nullptr;
+  }
+  // The encoder is created here but its handle is worth more than a by-name
+  // lookup later: bitrate retuning and probe attachment both need it, and one
+  // of those runs on another thread. Hand it back rather than throw it away.
+  if (out_encoder != nullptr) {
+    *out_encoder = enc;
   }
   b.set(parse, "config-interval", -1);
   b.set_caps(tail, "caps", mux_caps);
@@ -1042,10 +1045,14 @@ auto output_template(output_proto proto,
                      const char* encoder,
                      const es_input_spec& es,
                      const std::string& hls_dir,
-                     std::string& err) -> GstElement*
+                     std::string& err,
+                     GstElement** out_encoder) -> GstElement*
 {
   // A segmenter needs a directory to write into; with none there is nothing to
   // build, and no graph is better than one writing to an unconfigured path.
+  if (out_encoder != nullptr) {
+    *out_encoder = nullptr;
+  }
   if (proto == output_proto::hls && hls_dir.empty()) {
     err = "hls output has no spool directory";
     return nullptr;
@@ -1264,7 +1271,7 @@ auto output_template(output_proto proto,
       }
       GstElement* tail = add_transcode_video(
           b, osrc, transcode, enc, parser,
-          transcode_video_caps(transcode.target, /*mpegts=*/false), err);
+          transcode_video_caps(transcode.target, /*mpegts=*/false), err, out_encoder);
       GstElement* mux = b.add(mux_name, "mux");
       GstElement* sink = b.add("rtmp2sink", "osink");
       if (tail == nullptr || mux == nullptr || sink == nullptr) {
@@ -1318,7 +1325,7 @@ auto output_template(output_proto proto,
       }
       GstElement* tail = add_transcode_video(
           b, osrc, transcode, enc, parser,
-          transcode_video_caps(transcode.target, /*mpegts=*/true), err);
+          transcode_video_caps(transcode.target, /*mpegts=*/true), err, out_encoder);
       GstElement* mux = b.add("mpegtsmux", nullptr);
       GstElement* sink = b.add(proto == output_proto::srt ? "srtsink"
                                                          : "ristsink",
@@ -1348,7 +1355,7 @@ auto output_template(output_proto proto,
       }
       GstElement* tail = add_transcode_video(
           b, osrc, transcode, enc, parser,
-          transcode_video_caps(transcode.target, /*mpegts=*/true), err);
+          transcode_video_caps(transcode.target, /*mpegts=*/true), err, out_encoder);
       GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
       if (tail == nullptr || hsink == nullptr
           || !b.link_into_request(tail, hsink, {"video"})) {
@@ -1430,13 +1437,15 @@ auto output::build_pipeline(std::string& err) -> bool
   }
 
   std::string build_err;
+  GstElement* venc = nullptr;
   GstElement* built = output_template(
       m_cfg.type,
       m_cfg.transcode,
       is_transcode ? chosen_encoder.c_str() : nullptr,
       m_es.spec(),
       m_hls_spool,
-      build_err);
+      build_err,
+      is_transcode ? &venc : nullptr);
   {
     std::lock_guard<std::mutex> guard(m_pipe_mutex);
     m_pipeline = built;
@@ -1448,6 +1457,10 @@ auto output::build_pipeline(std::string& err) -> bool
   }
 
   m_appsrc = gst_bin_get_by_name(GST_BIN(m_pipeline), "osrc");
+  // Cache the encoder the builder handed back, owning a ref like m_appsrc. It
+  // is read from the worker thread (probe attachment) and from main.cpp's
+  // retarget path, so a stable handle is what the by-name lookups replaced.
+  m_encoder = venc != nullptr ? GST_ELEMENT(gst_object_ref(venc)) : nullptr;
   // An hls output has no destination sink element: its destination is the spool
   // directory the segmenter writes into, and what confirms the publish is the
   // uploader's first accepted PUT rather than a buffer reaching a sink pad.
@@ -1496,7 +1509,10 @@ auto output::build_pipeline(std::string& err) -> bool
     // differ -- vaav1enc has no b-frames property, for instance -- and an
     // unguarded set would abort the pipeline for one target while working for
     // another.
-    GstElement* venc = gst_bin_get_by_name(GST_BIN(m_pipeline), "venc");
+    // Take a ref so the existing unref at the end of this block stays correct;
+    // the handle itself is the one build cached, not a fresh by-name lookup.
+    GstElement* venc = m_encoder != nullptr
+        ? GST_ELEMENT(gst_object_ref(m_encoder)) : nullptr;
     if (venc != nullptr) {
       // The target this attempt starts with: the bootstrap rate, which is the
       // declared rate when the link has not been measured and a rate the transit
@@ -1663,7 +1679,9 @@ auto output::build_pipeline(std::string& err) -> bool
       // encoder and buffers the muxer emits. A pinned appsrc with a low encoder
       // input count is the encoder, a high input count with a low output count
       // is the muxer or the sink.
-      if (GstElement* enc = gst_bin_get_by_name(GST_BIN(m_pipeline), "venc");
+      if (GstElement* enc =
+              m_encoder != nullptr ? GST_ELEMENT(gst_object_ref(m_encoder))
+                                   : nullptr;
           enc != nullptr) {
         if (GstPad* pad = gst_element_get_static_pad(enc, "sink");
             pad != nullptr) {
@@ -1914,6 +1932,10 @@ auto output::destroy_pipeline() -> void
   if (m_audio_appsrc != nullptr) {
     gst_object_unref(m_audio_appsrc);
     m_audio_appsrc = nullptr;
+  }
+  if (m_encoder != nullptr) {
+    gst_object_unref(m_encoder);
+    m_encoder = nullptr;
   }
   if (pipeline != nullptr) {
     gst_object_unref(pipeline);
@@ -3201,7 +3223,8 @@ auto output::set_video_caps(std::size_t frame_bytes,
   // rate this product publishes.
   if (m_cfg.type == output_proto::hls && m_cfg.transcode.gop == 0)
   {
-    GstElement* venc = gst_bin_get_by_name(GST_BIN(m_pipeline), "venc");
+    GstElement* venc = m_encoder != nullptr
+        ? GST_ELEMENT(gst_object_ref(m_encoder)) : nullptr;
     if (venc != nullptr)
     {
       if (has_property(venc, "key-int-max"))
