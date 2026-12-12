@@ -85,7 +85,7 @@ auto encoder_fragment(const std::string& encoder, int bitrate_kbps)
         "av1enc target-bitrate={} cpu-used=8 keyframe-max-dist=1",
         bitrate_kbps);
   }
-  if (encoder == "x264enc" || encoder == "x265enc") {
+  if (encoder == "x264enc") {
     // CONSTANT QUALITY, not a rate cap. Every slate frame is a keyframe, so a
     // bitrate target divides into a per-frame budget that a 1080p intra frame
     // cannot fit: at the 1500 kbps default that is ~6 KB a frame, and the
@@ -99,11 +99,22 @@ auto encoder_fragment(const std::string& encoder, int bitrate_kbps)
     // and the mark look blocky on a 2.5 Mbps stream. Measured on 1080p: fast is
     // pixel-identical to medium here and renders the whole 60-frame slate in
     // 0.34 s, so a small node still lands well inside the 5 s render deadline.
+    // `pass=qual`/`quantizer`/`tune=stillimage` are x264enc properties.
     (void)bitrate_kbps;
     return std::format(
         "{} pass=qual quantizer=14 speed-preset=fast tune=stillimage "
         "key-int-max=1",
         encoder);
+  }
+  if (encoder == "x265enc") {
+    // x265enc has none of the x264enc properties above: no `pass`, no
+    // `quantizer`, and its `tune` enum is none/psnr/ssim/grain (no stillimage).
+    // Its constant-quality knob is `qp`, which switches it to implied CQP mode.
+    // Passing the x264 property set here fails the parse ("no property \"pass\""),
+    // which silently degraded the slate to "video render failed" and left the
+    // encoder with no slate picture at all.
+    (void)bitrate_kbps;
+    return std::format("{} qp=14 speed-preset=fast key-int-max=1", encoder);
   }
   if (encoder == "vah264enc" || encoder == "vah265enc"
       || encoder == "vaav1enc") {

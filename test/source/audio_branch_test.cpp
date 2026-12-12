@@ -437,7 +437,7 @@ auto main() -> int
   transcode_config h264;
   h264.target = transcode_target::h264;
   const std::string tmpl =
-      output_template(output_proto::rtmp, h264, "vah264enc");
+      output_template_string(output_proto::rtmp, h264, "vah264enc");
   const std::string branch = rtmp_audio_branch(true);
 
   // 1) The branch is the product's, and its capsfilter states only what is

@@ -223,6 +223,19 @@ private:
   GstElement* m_aslate_appsrc = nullptr;
   GstElement* m_vsink = nullptr;
   GstElement* m_asink = nullptr;
+  // Retired demux pads are sunk here so a pad that is no longer feeding a branch
+  // still has a peer (an encoder restart changes its PIDs, so tsdemux announces a
+  // replacement pad; the stale one must be dropped or the branch stays dead).
+  GstElement* m_vdrop = nullptr;
+  GstElement* m_adrop = nullptr;
+  // The demux pad currently feeding each branch. Retained across pad-added
+  // callbacks so a re-describe can retire the stale one instead of refusing the
+  // live replacement.
+  GstPad* m_video_pad = nullptr;
+  GstPad* m_audio_pad = nullptr;
+  // Serialises link_demux_pad: a re-describe must not interleave with the first
+  // link (demo pad-added fires on the streaming thread).
+  std::mutex m_pad_mutex;
   selector m_vsw;
   selector m_asw;
   guint m_vprobe = 0;

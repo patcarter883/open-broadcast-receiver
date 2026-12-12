@@ -323,6 +323,7 @@ logLevel: info
 rtsp: no
 hls: no
 webrtc: no
+moq: no
 srt: no
 rtmp: yes
 rtmpAddress: ${SINK_HOST}:${RTMP_PORT_S}

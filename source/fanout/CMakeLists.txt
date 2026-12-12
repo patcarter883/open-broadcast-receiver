@@ -48,6 +48,7 @@ target_compile_features(fanout_lib PUBLIC cxx_std_20)
 
 target_link_libraries(fanout_lib PUBLIC
     receiver_lib
+    pipeline_lib
     ring_lib
     httplib_tls
 )

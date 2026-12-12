@@ -4,6 +4,7 @@
 #include "fanout/output.h"
 
 #include "fanout/appsrc_cap.h"
+#include "pipeline/pipeline_builder.h"
 #include "fanout/hls_uploader.h"
 
 #include <algorithm>
@@ -53,6 +54,9 @@ constexpr auto k_feed_stats_period = std::chrono::seconds(2);
 constexpr int k_audio_rate = 48000;
 constexpr int k_audio_channels = 2;
 constexpr int k_audio_bitrate_bps = 128000;
+// An hls segment is 2 s of media, in nanoseconds. splitmuxsink cuts on
+// keyframes, so this is the segment's upper bound rather than its exact length.
+constexpr std::uint64_t k_hls_segment_ns = 2'000'000'000ULL;
 
 // The appsrcs of a standby-enabled output (see es_input_spec). block=false for
 // the same reason the ts path's are: a stalled sink must not park the feed
@@ -307,28 +311,24 @@ auto output::apply_encoder_bitrate(int target_kbps) -> void
   // The pipeline belongs to the worker thread; take a reference under the same
   // mutex pipeline() uses, then touch the encoder outside it. If no attempt is
   // live, the value is picked up by the next build's target computation.
-  GstElement* pipe = nullptr;
+  GstElement* venc = nullptr;
   {
     std::lock_guard<std::mutex> guard(m_pipe_mutex);
-    if (m_pipeline != nullptr) {
-      pipe = GST_ELEMENT(gst_object_ref(m_pipeline));
+    if (m_pipeline != nullptr && m_encoder != nullptr) {
+      venc = GST_ELEMENT(gst_object_ref(m_encoder));
     }
   }
-  if (pipe != nullptr) {
-    GstElement* venc = gst_bin_get_by_name(GST_BIN(pipe), "venc");
-    if (venc != nullptr) {
-      if (has_property(venc, "bitrate")) {
-        g_object_set(venc, "bitrate", static_cast<gint>(target_kbps), nullptr);
-        m_applied_bitrate_kbps.store(target_kbps, std::memory_order_relaxed);
-        log(std::format(
-            "bitrate {} -> {} kbps (link measured {} kbps, portal {} kbps)\n",
-            applied, target_kbps,
-            m_measured_link_kbps.load(std::memory_order_relaxed),
-            m_cfg.transcode.bitrate_kbps));
-      }
-      gst_object_unref(venc);
+  if (venc != nullptr) {
+    if (has_property(venc, "bitrate")) {
+      g_object_set(venc, "bitrate", static_cast<gint>(target_kbps), nullptr);
+      m_applied_bitrate_kbps.store(target_kbps, std::memory_order_relaxed);
+      log(std::format(
+          "bitrate {} -> {} kbps (link measured {} kbps, portal {} kbps)\n",
+          applied, target_kbps,
+          m_measured_link_kbps.load(std::memory_order_relaxed),
+          m_cfg.transcode.bitrate_kbps));
     }
-    gst_object_unref(pipe);
+    gst_object_unref(venc);
   }
 }
 
@@ -455,6 +455,196 @@ constexpr auto es_chain_for(codec c) -> es_video_chain
 // the explicit muxer of the FLV and TS templates; an hls output has none,
 // because its muxer is the segmenter's own (splitmuxsink muxer=mpegtsmux), so
 // the segmenter is what an audio branch links into.
+// The caps the string mirror spells for the audio branch appsrc/tail, shared
+// with the tests that assert stage/output framing agreement.
+constexpr std::string_view k_es_audio_appsrc_caps =
+    "audio/mpeg,mpegversion=4,stream-format=adts,parsed=true";
+constexpr std::string_view k_acaps_caps =
+    "audio/mpeg,mpegversion=4,stream-format=raw";
+
+// Add the audio branch (aq -> aacparse -> [transcode chain] -> acaps). When
+// `head` is given it is linked into aq (the ES-ring case: an audio appsrc);
+// when it is null aq's sink is left open for the demuxer's pad-added handler.
+// Nothing here reaches the muxer: acaps is linked by the caller.
+auto add_audio_branch(pipeline_builder& b, bool transcode,
+                      GstElement* head = nullptr) -> bool
+{
+  GstElement* aq = b.add("queue", "aq");
+  GstElement* parse = b.add("aacparse", "aparse");
+  GstElement* acaps = b.add("capsfilter", "acaps");
+  if (aq == nullptr || parse == nullptr || acaps == nullptr) {
+    return false;
+  }
+  b.set_caps(acaps, "caps", k_acaps_caps.data());
+  if (head != nullptr && !b.link(head, aq)) {
+    return false;
+  }
+  if (!b.link(aq, parse)) {
+    return false;
+  }
+  if (!transcode) {
+    return b.link(parse, acaps);
+  }
+  GstElement* adec = b.add("avdec_aac", "adec");
+  GstElement* aconv = b.add("audioconvert", "aconv");
+  GstElement* aresample = b.add("audioresample", "aresample");
+  GstElement* raws = b.add("capsfilter", nullptr);
+  GstElement* aenc = b.add("avenc_aac", "aenc");
+  GstElement* aencparse = b.add("aacparse", "aencparse");
+  if (adec == nullptr || aconv == nullptr || aresample == nullptr
+      || raws == nullptr || aenc == nullptr || aencparse == nullptr) {
+    return false;
+  }
+  const std::string raw_caps = std::format("audio/x-raw,rate={},channels={}",
+                                           k_audio_rate, k_audio_channels);
+  b.set_caps(raws, "caps", raw_caps.c_str());
+  b.set(aenc, "bitrate", k_audio_bitrate_bps);
+  return b.link(parse, adec) && b.link(adec, aconv)
+      && b.link(aconv, aresample) && b.link(aresample, raws)
+      && b.link(raws, aenc) && b.link(aenc, aencparse)
+      && b.link(aencparse, acaps);
+}
+
+// Add an appsrc with the shared live/no-block configuration.
+auto add_appsrc(pipeline_builder& b, const char* name, const char* caps)
+    -> GstElement*
+{
+  GstElement* src = b.add("appsrc", name);
+  if (src == nullptr) {
+    return nullptr;
+  }
+  b.set(src, "is-live", true);
+  b.set(src, "format", "time");
+  b.set(src, "block", false);
+  b.set(src, "max-bytes", static_cast<guint64>(4194304));
+  b.set_caps(src, "caps", caps);
+  return src;
+}
+
+// Splitmuxsink segmenter (muxer=mpegtsmux) named hsink, plus the shared ddrop
+// funnel. Returns the segmenter so a video/audio branch can request its pads.
+auto add_hls_segmenter(pipeline_builder& b,
+                       const std::string& dir,
+                       std::string& err) -> GstElement*
+{
+  GstElement* hsink = b.add("splitmuxsink", "hsink");
+  GstElement* ddrop = b.add("funnel", "ddrop");
+  GstElement* drop_sink = b.add("fakesink", nullptr);
+  if (hsink == nullptr || ddrop == nullptr || drop_sink == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  b.set(hsink, "muxer-factory", "mpegtsmux");
+  const std::string location = dir + "/%05d.ts";
+  b.set(hsink, "location", location.c_str());
+  b.set(hsink, "max-size-time", static_cast<guint64>(k_hls_segment_ns));
+  b.set(drop_sink, "sync", false);
+  b.set(drop_sink, "async", false);
+  if (!b.link(ddrop, drop_sink)) {
+    b.finish(err);
+    return nullptr;
+  }
+  return hsink;
+}
+
+// The shared drop funnel (ddrop -> fakesink sync=false async=false).
+auto add_drop_funnel(pipeline_builder& b) -> bool
+{
+  GstElement* ddrop = b.add("funnel", "ddrop");
+  GstElement* drop_sink = b.add("fakesink", nullptr);
+  if (ddrop == nullptr || drop_sink == nullptr) {
+    return false;
+  }
+  b.set(drop_sink, "sync", false);
+  b.set(drop_sink, "async", false);
+  return b.link(ddrop, drop_sink);
+}
+
+// The video tail shared by transcode outputs: head -> queue -> [vapostproc ->
+// size] -> NV12 pin -> encoder -> parser(config-interval=-1) -> mux_caps.
+// Returns the tail capsfilter (whose src the caller links into the muxer).
+// The capsfilter between the parser and the muxer must state the stream-format
+// the MUXER accepts, and the two muxer families disagree: flvmux/eflvmux take
+// the sample-entry form (h264 `avc`, h265 `hvc1`) and mpegtsmux -- the srt,
+// rist and hls carrier, directly or proxied by splitmuxsink -- takes
+// `byte-stream`. Pinning one format for every carrier left the MPEG-TS outputs
+// unlinkable at build time ("no common format"), so an hls output failed before
+// a single segment was written and retried forever. params: alignment and
+// profile are stated too, because two encoder defaults depend on the profile.
+auto transcode_video_caps(transcode_target target, bool mpegts) -> const char*
+{
+  if (target == transcode_target::h265) {
+    return mpegts
+        ? "video/x-h265,stream-format=byte-stream,alignment=au,profile=main"
+        : "video/x-h265,stream-format=hvc1,alignment=au,profile=main";
+  }
+  return mpegts
+      ? "video/x-h264,stream-format=byte-stream,alignment=au,profile=high"
+      : "video/x-h264,stream-format=avc,alignment=au,profile=high";
+}
+
+auto add_transcode_video(pipeline_builder& b,
+                         GstElement* head,
+                         const transcode_config& transcode,
+                         const char* encoder,
+                         const char* parser,
+                         const char* mux_caps,
+                         std::string& err,
+                         GstElement** out_encoder) -> GstElement*
+{
+  GstElement* queue = b.add("queue", nullptr);
+  GstElement* enc = b.add(encoder, "venc");
+  GstElement* parse = b.add(parser, nullptr);
+  GstElement* tail = b.add("capsfilter", nullptr);
+  if (queue == nullptr || enc == nullptr || parse == nullptr
+      || tail == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  // The encoder is created here but its handle is worth more than a by-name
+  // lookup later: bitrate retuning and probe attachment both need it, and one
+  // of those runs on another thread. Hand it back rather than throw it away.
+  if (out_encoder != nullptr) {
+    *out_encoder = enc;
+  }
+  b.set(parse, "config-interval", -1);
+  b.set_caps(tail, "caps", mux_caps);
+  if (!b.link(head, queue)) {
+    b.finish(err);
+    return nullptr;
+  }
+  GstElement* prev = queue;
+  const bool scaled = transcode.scale_width > 0 && transcode.scale_height > 0;
+  if (scaled) {
+    GstElement* scale = b.add("vapostproc", nullptr);
+    if (scale == nullptr || !b.link(prev, scale)) {
+      b.finish(err);
+      return nullptr;
+    }
+    prev = scale;
+  }
+  // The encoder is handed 4:2:0 8-bit and nothing else; an output size is
+  // folded into the same filter, so a destination gets the size it was
+  // promised rather than the ingest size.
+  const std::string raw_caps = std::format(
+      "video/x-raw,{}format=NV12",
+      scaled ? std::format("width={},height={},", transcode.scale_width,
+                           transcode.scale_height)
+             : std::string {});
+  GstElement* raw = b.add("capsfilter", nullptr);
+  if (raw == nullptr) {
+    b.finish(err);
+    return nullptr;
+  }
+  b.set_caps(raw, "caps", raw_caps.c_str());
+  if (!b.link(prev, raw) || !b.link(raw, enc) || !b.link(enc, parse)
+      || !b.link(parse, tail)) {
+    b.finish(err);
+    return nullptr;
+  }
+  return tail;
+}
+
 auto muxer_element(GstElement* pipeline) -> GstElement*
 {
   if (pipeline == nullptr) {
@@ -467,11 +657,6 @@ auto muxer_element(GstElement* pipeline) -> GstElement*
   return mux;
 }
 
-// An hls segment is 2 s of media, in nanoseconds: a clock-time property is not
-// written as "2s" in a gst_parse string, so the value is stated in the unit the
-// parser accepts. splitmuxsink cuts on keyframes, so this is the segment's
-// upper bound rather than its exact length.
-constexpr std::uint64_t k_hls_segment_ns = 2'000'000'000ULL;
 
 // The tail every hls template ends in. splitmuxsink is the destination: it cuts
 // the transport stream into `<dir>/%05d.ts` fragments and its own muxer
@@ -511,7 +696,7 @@ auto hls_spool_dir(std::string_view output_id) -> std::string
   return (root / "obr-hls" / name).string();
 }
 
-auto output_template(output_proto proto,
+auto output_template_string(output_proto proto,
                      const transcode_config& transcode,
                      const char* encoder,
                      const es_input_spec& es,
@@ -529,7 +714,7 @@ auto output_template(output_proto proto,
   // audio branch dies silently, the muxer stays capless on its audio pad and
   // never emits, so the sink never prerolls and the publish looks frozen.
   constexpr std::string_view k_audio_appsrc =
-      "appsrc name=asrc is-live=true do-timestamp=true format=time "
+      "appsrc name=asrc is-live=true do-timestamp=false format=time "
       "block=false max-bytes=4194304 caps=video/mpegts,systemstream=true ";
 
   // An hls template is a segmenter pointed at a directory. With no directory
@@ -676,7 +861,7 @@ auto output_template(output_proto proto,
   // states the format rather than converting it: a stream that does not satisfy
   // it fails to negotiate instead of silently changing profile. Placed after the
   // scaler so the scaler's own output is constrained by it too.
-  constexpr std::string_view k_raw_nv12 = "video/x-raw,format=NV12 ! ";
+  constexpr std::string_view k_raw_prefix = "video/x-raw,";
 
   // An output size is applied to the RAW frames BEFORE the encoder, so the
   // destination receives the size it was promised rather than the ingest size.
@@ -699,18 +884,23 @@ auto output_template(output_proto proto,
   //
   // The size is applied to frames on their way INTO the encoder, so a destination
   // receives the size it was promised rather than the ingest size.
+  // gst_parse_launch cannot carry two adjacent `video/x-raw,...` capsfilters --
+  // it reads the bare second one as an element named "video" -- so the scaler
+  // size and the format pin must be ONE filter, not the two they would each
+  // emit.
   std::string scale;
+  std::string size;
   if (transcode.scale_width > 0 && transcode.scale_height > 0) {
-    scale = std::format("vapostproc "
-                        "! video/x-raw,width={},height={} ! ",
-                        transcode.scale_width,
-                        transcode.scale_height);
+    scale = "vapostproc ! ";
+    size = std::format("width={},height={},", transcode.scale_width,
+                       transcode.scale_height);
   }
+  const std::string k_raw_nv12 =
+      std::format("{}{}format=NV12 ! ", k_raw_prefix, size);
 
   switch (proto) {
     case output_proto::rtmp:
     case output_proto::rtmps: {
-      const bool hevc = transcode.target == transcode_target::h265;
       const char* mux = transcode_muxer(proto, transcode.target);
       // The profile is stated in caps, not a property: the VA encoders expose no
       // profile property at all (vah264enc's and vah265enc's GStreamer property
@@ -721,9 +911,8 @@ auto output_template(output_proto proto,
       // against a profile that may not have permitted them. h264 asks for high
       // (the superset, and what YouTube accepts); h265 asks for main, the
       // interoperable choice for HEVC.
-      const std::string vcaps = hevc
-          ? "video/x-h265,stream-format=hvc1,alignment=au,profile=main"
-          : "video/x-h264,stream-format=avc,alignment=au,profile=high";
+      const std::string vcaps =
+          transcode_video_caps(transcode.target, /*mpegts=*/false);
       // Standby enabled: the encode chain is identical; only the audio source
       // changes. The per-output tsdemux is gone because the stage already
       // parsed the audio AUs and publishes them into the audio es_ring, and
@@ -782,7 +971,7 @@ auto output_template(output_proto proto,
       const char* custom = transcode.target == transcode_target::av1
           ? " enable-custom-mappings=true" : "";
       return std::format(
-          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 "
+          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 ! {} "
           "! mpegtsmux alignment=7{} "
           "! srtsink name=osink wait-for-connection=false",
           k_appsrc,
@@ -790,19 +979,21 @@ auto output_template(output_proto proto,
           k_raw_nv12,
           enc,
           parse,
+          transcode_video_caps(transcode.target, /*mpegts=*/true),
           custom);
     }
     case output_proto::rist: {
       const char* custom = transcode.target == transcode_target::av1
           ? " enable-custom-mappings=true" : "";
       return std::format(
-          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 "
+          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 ! {} "
           "! mpegtsmux alignment=7{} ! ristsink name=osink",
           k_appsrc,
           scale,
           k_raw_nv12,
           enc,
           parse,
+          transcode_video_caps(transcode.target, /*mpegts=*/true),
           custom);
     }
     case output_proto::hls: {
@@ -825,13 +1016,381 @@ auto output_template(output_proto proto,
                 "! tsdemux name=ad "
               + rtmp_audio_branch(true);
       return std::format(
-          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 "
+          "{}! queue ! {}{}{} name=venc ! {} config-interval=-1 ! {} "
           "! hsink.video {}{}",
-          k_appsrc, scale, k_raw_nv12, enc, parse, audio,
+          k_appsrc, scale, k_raw_nv12, enc, parse,
+          transcode_video_caps(transcode.target, /*mpegts=*/true), audio,
           hls_segmenter(hls_dir));
     }
   }
   return {};
+}
+
+// ---------------------------------------------------------------------------
+// Graph construction (the product's build path)
+// ---------------------------------------------------------------------------
+//
+// output_template() assembles every output shape element-by-element. Each link
+// is stated explicitly, so the class of bug this migration exists to remove --
+// gst_parse_launch treating an unlinked `queue` as a separate chain head and
+// building a branch attached to nothing -- is not expressible here. The shapes
+// match output_template_string() exactly; pipeline_build_test holds the two in
+// step.
+//
+// The muxer's video/audio pads are REQUEST pads. Video is requested and linked
+// here at build time; audio is deliberately left for attach_*_audio_branch to
+// request, because a starved audio pad holds flvmux in PAUSED with no error.
+auto output_template(output_proto proto,
+                     const transcode_config& transcode,
+                     const char* encoder,
+                     const es_input_spec& es,
+                     const std::string& hls_dir,
+                     std::string& err,
+                     GstElement** out_encoder) -> GstElement*
+{
+  // A segmenter needs a directory to write into; with none there is nothing to
+  // build, and no graph is better than one writing to an unconfigured path.
+  if (out_encoder != nullptr) {
+    *out_encoder = nullptr;
+  }
+  if (proto == output_proto::hls && hls_dir.empty()) {
+    err = "hls output has no spool directory";
+    return nullptr;
+  }
+
+  constexpr const char* k_mpegts_caps = "video/mpegts,systemstream=true";
+  pipeline_builder b;
+  const bool es_mode = transcode.target == transcode_target::none && es.enabled;
+
+  // ---- Standby-enabled copy: remux access units from the es_ring ----------
+  if (es_mode) {
+    const es_video_chain chain = es_chain_for(es.video_codec);
+    GstElement* osrc = add_appsrc(b, "osrc", chain.appsrc_caps);
+    GstElement* parse = b.add(chain.parser, nullptr);
+    GstElement* vcap = b.add("capsfilter", nullptr);
+    if (osrc == nullptr || parse == nullptr || vcap == nullptr) {
+      b.finish(err);
+      return nullptr;
+    }
+    b.set(parse, "config-interval", -1);
+    b.set_caps(vcap, "caps", chain.mux_caps);
+    if (!b.link(osrc, parse) || !b.link(parse, vcap)) {
+      b.finish(err);
+      return nullptr;
+    }
+    switch (proto) {
+      case output_proto::srt:
+      case output_proto::rist: {
+        GstElement* mux = b.add("mpegtsmux", "mux");
+        GstElement* sink = b.add(proto == output_proto::srt ? "srtsink"
+                                                           : "ristsink",
+                                 "osink");
+        if (mux == nullptr || sink == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(mux, "alignment", 7);
+        if (proto == output_proto::srt) {
+          b.set(sink, "wait-for-connection", false);
+        }
+        if (!b.link(vcap, mux) || !b.link(mux, sink)) {
+          b.finish(err);
+          return nullptr;
+        }
+        GstElement* acaps = nullptr;
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+          acaps = b.find("acaps");
+          if (acaps == nullptr
+              || !b.link_into_request(acaps, mux, {"sink_%d"})) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+        return b.finish(err);
+      }
+      case output_proto::rtmp:
+      case output_proto::rtmps: {
+        GstElement* mux = b.add(chain.flv_mux, "mux");
+        GstElement* sink = b.add("rtmp2sink", "osink");
+        if (mux == nullptr || sink == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(mux, "streamable", true);
+        b.set(mux, "latency", static_cast<guint64>(1000000000));
+        b.set(sink, "async-connect", true);
+        if (!b.link(vcap, mux) || !b.link(mux, sink)) {
+          b.finish(err);
+          return nullptr;
+        }
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+        if (!add_drop_funnel(b)) {
+          b.finish(err);
+          return nullptr;
+        }
+        return b.finish(err);
+      }
+      case output_proto::hls: {
+        GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
+        if (hsink == nullptr
+            || !b.link_into_request(vcap, hsink, {"video"})) {
+          b.finish(err);
+          return nullptr;
+        }
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+        return b.finish(err);
+      }
+    }
+    return nullptr;
+  }
+
+  // ---- Copy-only (no re-encode) ------------------------------------------
+  if (transcode.target == transcode_target::none) {
+    switch (proto) {
+      case output_proto::srt:
+      case output_proto::rist: {
+        GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+        GstElement* tsparse = b.add("tsparse", nullptr);
+        GstElement* sink = b.add(proto == output_proto::srt ? "srtsink"
+                                                           : "ristsink",
+                                 "osink");
+        if (osrc == nullptr || tsparse == nullptr || sink == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(tsparse, "alignment", 7);
+        if (proto == output_proto::srt) {
+          b.set(sink, "wait-for-connection", false);
+        }
+        if (!b.link(osrc, tsparse) || !b.link(tsparse, sink)) {
+          b.finish(err);
+          return nullptr;
+        }
+        return b.finish(err);
+      }
+      case output_proto::rtmp:
+      case output_proto::rtmps: {
+        GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+        GstElement* tsparse = b.add("tsparse", nullptr);
+        GstElement* demux = b.add("tsdemux", "d");
+        GstElement* vq = b.add("queue", "vq");
+        GstElement* vparse = b.add("h264parse", nullptr);
+        GstElement* vcap = b.add("capsfilter", nullptr);
+        GstElement* mux = b.add("flvmux", "mux");
+        GstElement* sink = b.add("rtmp2sink", "osink");
+        if (osrc == nullptr || tsparse == nullptr || demux == nullptr
+            || vq == nullptr || vparse == nullptr || vcap == nullptr
+            || mux == nullptr || sink == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(tsparse, "set-timestamps", true);
+        b.set(tsparse, "alignment", 7);
+        b.set(vparse, "config-interval", -1);
+        b.set_caps(vcap, "caps",
+                   "video/x-h264,stream-format=avc,alignment=au");
+        b.set(mux, "streamable", true);
+        b.set(mux, "latency", static_cast<guint64>(1000000000));
+        b.set(sink, "async-connect", true);
+        // The demuxer is left unlinked; demux_pad_added routes each announced
+        // pad by caps to vq / aq / the ddrop funnel.
+        if (!b.link(osrc, tsparse) || !b.link(tsparse, demux)
+            || !b.link(vq, vparse) || !b.link(vparse, vcap)
+            || !b.link_into_request(vcap, mux, {"video"})
+            || !b.link(mux, sink) || !add_audio_branch(b, false)
+            || !add_drop_funnel(b)) {
+          b.finish(err);
+          return nullptr;
+        }
+        return b.finish(err);
+      }
+      case output_proto::hls: {
+        const es_video_chain chain = es_chain_for(es.video_codec);
+        GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+        GstElement* tsparse = b.add("tsparse", nullptr);
+        GstElement* demux = b.add("tsdemux", "d");
+        GstElement* vq = b.add("queue", "vq");
+        GstElement* vparse = b.add(chain.parser, nullptr);
+        GstElement* vcap = b.add("capsfilter", nullptr);
+        if (osrc == nullptr || tsparse == nullptr || demux == nullptr
+            || vq == nullptr || vparse == nullptr || vcap == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(tsparse, "set-timestamps", true);
+        b.set(tsparse, "alignment", 7);
+        b.set(vparse, "config-interval", -1);
+        b.set_caps(vcap, "caps", chain.mux_caps);
+        GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
+        if (hsink == nullptr
+            || !b.link(osrc, tsparse) || !b.link(tsparse, demux)
+            || !b.link(vq, vparse) || !b.link(vparse, vcap)
+            || !b.link_into_request(vcap, hsink, {"video"})
+            || !add_audio_branch(b, false)) {
+          b.finish(err);
+          return nullptr;
+        }
+        return b.finish(err);
+      }
+    }
+    return nullptr;
+  }
+
+  // ---- Transcode ---------------------------------------------------------
+  const char* enc = encoder != nullptr ? encoder : "";
+  const char* parser = transcode_target_parser(transcode.target);
+
+  switch (proto) {
+    case output_proto::rtmp:
+    case output_proto::rtmps: {
+      const char* mux_name = transcode_muxer(proto, transcode.target);
+      GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+      if (osrc == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      GstElement* tail = add_transcode_video(
+          b, osrc, transcode, enc, parser,
+          transcode_video_caps(transcode.target, /*mpegts=*/false), err, out_encoder);
+      GstElement* mux = b.add(mux_name, "mux");
+      GstElement* sink = b.add("rtmp2sink", "osink");
+      if (tail == nullptr || mux == nullptr || sink == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      b.set(mux, "streamable", true);
+      b.set(sink, "async-connect", true);
+      b.set(sink, "sync", false);
+      if (!b.link_into_request(tail, mux, {"video"}) || !b.link(mux, sink)) {
+        b.finish(err);
+        return nullptr;
+      }
+      if (es.enabled) {
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+      } else {
+        GstElement* asrc = add_appsrc(b, "asrc", k_mpegts_caps);
+        GstElement* atsparse = b.add("tsparse", nullptr);
+        GstElement* ademux = b.add("tsdemux", "ad");
+        if (asrc == nullptr || atsparse == nullptr || ademux == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(atsparse, "set-timestamps", true);
+        b.set(atsparse, "alignment", 7);
+        if (!b.link(asrc, atsparse) || !b.link(atsparse, ademux)
+            || !add_audio_branch(b, true)) {
+          b.finish(err);
+          return nullptr;
+        }
+      }
+      if (!add_drop_funnel(b)) {
+        b.finish(err);
+        return nullptr;
+      }
+      return b.finish(err);
+    }
+    case output_proto::srt:
+    case output_proto::rist: {
+      GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+      if (osrc == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      GstElement* tail = add_transcode_video(
+          b, osrc, transcode, enc, parser,
+          transcode_video_caps(transcode.target, /*mpegts=*/true), err, out_encoder);
+      GstElement* mux = b.add("mpegtsmux", nullptr);
+      GstElement* sink = b.add(proto == output_proto::srt ? "srtsink"
+                                                         : "ristsink",
+                               "osink");
+      if (tail == nullptr || mux == nullptr || sink == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      b.set(mux, "alignment", 7);
+      if (transcode.target == transcode_target::av1) {
+        b.set(mux, "enable-custom-mappings", true);
+      }
+      if (proto == output_proto::srt) {
+        b.set(sink, "wait-for-connection", false);
+      }
+      if (!b.link(tail, mux) || !b.link(mux, sink)) {
+        b.finish(err);
+        return nullptr;
+      }
+      return b.finish(err);
+    }
+    case output_proto::hls: {
+      GstElement* osrc = add_appsrc(b, "osrc", k_mpegts_caps);
+      if (osrc == nullptr) {
+        b.finish(err);
+        return nullptr;
+      }
+      GstElement* tail = add_transcode_video(
+          b, osrc, transcode, enc, parser,
+          transcode_video_caps(transcode.target, /*mpegts=*/true), err, out_encoder);
+      GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
+      if (tail == nullptr || hsink == nullptr
+          || !b.link_into_request(tail, hsink, {"video"})) {
+        b.finish(err);
+        return nullptr;
+      }
+      if (es.enabled) {
+        if (es.audio) {
+          GstElement* asrc = add_appsrc(b, "asrc",
+                                        k_es_audio_appsrc_caps.data());
+          if (asrc == nullptr || !add_audio_branch(b, true, asrc)) {
+            b.finish(err);
+            return nullptr;
+          }
+        }
+      } else {
+        GstElement* asrc = add_appsrc(b, "asrc", k_mpegts_caps);
+        GstElement* atsparse = b.add("tsparse", nullptr);
+        GstElement* ademux = b.add("tsdemux", "ad");
+        if (asrc == nullptr || atsparse == nullptr || ademux == nullptr) {
+          b.finish(err);
+          return nullptr;
+        }
+        b.set(atsparse, "set-timestamps", true);
+        b.set(atsparse, "alignment", 7);
+        if (!b.link(asrc, atsparse) || !b.link(atsparse, ademux)
+            || !add_audio_branch(b, true)) {
+          b.finish(err);
+          return nullptr;
+        }
+      }
+      return b.finish(err);
+    }
+  }
+  return nullptr;
 }
 
 auto output::build_pipeline(std::string& err) -> bool
@@ -877,31 +1436,31 @@ auto output::build_pipeline(std::string& err) -> bool
     }
   }
 
-  const std::string tmpl = output_template(
+  std::string build_err;
+  GstElement* venc = nullptr;
+  GstElement* built = output_template(
       m_cfg.type,
       m_cfg.transcode,
       is_transcode ? chosen_encoder.c_str() : nullptr,
       m_es.spec(),
-      m_hls_spool);
-
-  GError* gerr = nullptr;
-  GstElement* parsed = gst_parse_launch(tmpl.c_str(), &gerr);
+      m_hls_spool,
+      build_err,
+      is_transcode ? &venc : nullptr);
   {
     std::lock_guard<std::mutex> guard(m_pipe_mutex);
-    m_pipeline = parsed;
+    m_pipeline = built;
   }
-  if (m_pipeline == nullptr || gerr != nullptr) {
-    err = (gerr != nullptr && gerr->message != nullptr)
-        ? gerr->message
-        : "gst_parse_launch failed";
-    if (gerr != nullptr) {
-      g_error_free(gerr);
-    }
+  if (m_pipeline == nullptr) {
+    err = build_err.empty() ? "could not build the output pipeline" : build_err;
     destroy_pipeline();
     return false;
   }
 
   m_appsrc = gst_bin_get_by_name(GST_BIN(m_pipeline), "osrc");
+  // Cache the encoder the builder handed back, owning a ref like m_appsrc. It
+  // is read from the worker thread (probe attachment) and from main.cpp's
+  // retarget path, so a stable handle is what the by-name lookups replaced.
+  m_encoder = venc != nullptr ? GST_ELEMENT(gst_object_ref(venc)) : nullptr;
   // An hls output has no destination sink element: its destination is the spool
   // directory the segmenter writes into, and what confirms the publish is the
   // uploader's first accepted PUT rather than a buffer reaching a sink pad.
@@ -950,7 +1509,10 @@ auto output::build_pipeline(std::string& err) -> bool
     // differ -- vaav1enc has no b-frames property, for instance -- and an
     // unguarded set would abort the pipeline for one target while working for
     // another.
-    GstElement* venc = gst_bin_get_by_name(GST_BIN(m_pipeline), "venc");
+    // Take a ref so the existing unref at the end of this block stays correct;
+    // the handle itself is the one build cached, not a fresh by-name lookup.
+    GstElement* venc = m_encoder != nullptr
+        ? GST_ELEMENT(gst_object_ref(m_encoder)) : nullptr;
     if (venc != nullptr) {
       // The target this attempt starts with: the bootstrap rate, which is the
       // declared rate when the link has not been measured and a rate the transit
@@ -1117,7 +1679,9 @@ auto output::build_pipeline(std::string& err) -> bool
       // encoder and buffers the muxer emits. A pinned appsrc with a low encoder
       // input count is the encoder, a high input count with a low output count
       // is the muxer or the sink.
-      if (GstElement* enc = gst_bin_get_by_name(GST_BIN(m_pipeline), "venc");
+      if (GstElement* enc =
+              m_encoder != nullptr ? GST_ELEMENT(gst_object_ref(m_encoder))
+                                   : nullptr;
           enc != nullptr) {
         if (GstPad* pad = gst_element_get_static_pad(enc, "sink");
             pad != nullptr) {
@@ -1293,9 +1857,12 @@ auto output::demux_pad_added(GstElement* demux,
     const bool takes_video = out->m_cfg.type == output_proto::hls
         || chain.parser == std::string_view {"h264parse"};
     // The copy path carries the video ES itself, so this pad has to reach its
-    // parser whichever position the demuxer exposed it in.
+    // parser whichever position the demuxer exposed it in. A re-describing
+    // source (an encoder restart changes its PIDs, so tsdemux announces a
+    // replacement video pad) is handled by attach_video_branch, which retires
+    // the stale pad the branch was holding instead of refusing the live one.
     if (takes_video && media == chain.appsrc_caps
-        && out->link_pad_to(pad, "vq", "sink")) {
+        && out->attach_video_branch(pad)) {
       return;
     }
     // A video ES this branch cannot carry (FLV refuses everything but H.264;
@@ -1347,6 +1914,13 @@ auto output::destroy_pipeline() -> void
       m_audio_mux_pad = nullptr;
     }
   }
+  {
+    std::lock_guard<std::mutex> guard(m_video_mutex);
+    if (m_video_demux_pad != nullptr) {
+      gst_object_unref(m_video_demux_pad);
+      m_video_demux_pad = nullptr;
+    }
+  }
   if (m_bus != nullptr) {
     gst_object_unref(m_bus);
     m_bus = nullptr;
@@ -1358,6 +1932,10 @@ auto output::destroy_pipeline() -> void
   if (m_audio_appsrc != nullptr) {
     gst_object_unref(m_audio_appsrc);
     m_audio_appsrc = nullptr;
+  }
+  if (m_encoder != nullptr) {
+    gst_object_unref(m_encoder);
+    m_encoder = nullptr;
   }
   if (pipeline != nullptr) {
     gst_object_unref(pipeline);
@@ -1805,6 +2383,61 @@ auto output::run_once() -> bool
   return true;  // stopping
 }
 
+// A copy output's video branch (vq -> parser -> mux.video) takes exactly one
+// demux pad. A re-describing source -- an encoder restart changes its PIDs, so
+// tsdemux announces a second video pad mid-session -- would otherwise leave the
+// branch holding the dead pad: the new pad is refused ("already carries another
+// demux pad"), video never reaches the parser, and the parser EOSes with "No
+// valid frames" long after the feed is live again. So the newest video pad wins:
+// the stale pad is unlinked and sunk, then the live pad is linked in its place.
+auto output::attach_video_branch(GstPad* demux_pad) -> bool
+{
+  std::lock_guard<std::mutex> guard(m_video_mutex);
+  GstElement* vq = gst_bin_get_by_name(GST_BIN(m_pipeline), "vq");
+  if (vq == nullptr) {
+    return false;
+  }
+  GstPad* vq_sink = gst_element_get_static_pad(vq, "sink");
+  if (vq_sink == nullptr) {
+    gst_object_unref(vq);
+    return false;
+  }
+  const bool same_pad = m_video_demux_pad == demux_pad;
+  if (!same_pad && gst_pad_is_linked(vq_sink)) {
+    bool holds_ours = false;
+    if (m_video_demux_pad != nullptr) {
+      GstPad* peer = gst_pad_get_peer(m_video_demux_pad);
+      holds_ours = peer == vq_sink;
+      if (peer != nullptr) {
+        gst_object_unref(peer);
+      }
+    }
+    if (!holds_ours) {
+      // vq is held by a pad this branch does not own; leave it alone.
+      gst_object_unref(vq_sink);
+      gst_object_unref(vq);
+      return false;
+    }
+    gst_pad_unlink(m_video_demux_pad, vq_sink);
+    sink_into_drop(m_video_demux_pad);
+    log(std::format("video source re-described; retired demux pad {}\n",
+                    GST_PAD_NAME(m_video_demux_pad) != nullptr
+                        ? GST_PAD_NAME(m_video_demux_pad)
+                        : "?"));
+  }
+  const bool linked =
+      same_pad || gst_pad_link(demux_pad, vq_sink) == GST_PAD_LINK_OK;
+  if (linked) {
+    if (m_video_demux_pad != nullptr) {
+      gst_object_unref(m_video_demux_pad);
+    }
+    m_video_demux_pad = GST_PAD(gst_object_ref(demux_pad));
+  }
+  gst_object_unref(vq_sink);
+  gst_object_unref(vq);
+  return linked;
+}
+
 // flvmux emits nothing until its audio pad carries data, so an audio pad it was
 // given but never receives data on holds the sink in PAUSED with no error
 // anywhere. The muxer's audio pad is therefore requested HERE, from the demux's
@@ -1814,13 +2447,44 @@ auto output::run_once() -> bool
 auto output::attach_audio_branch(GstPad* demux_pad) -> void
 {
   std::lock_guard<std::mutex> guard(m_audio_mutex);
-  if (m_audio_dropped.load(std::memory_order_acquire)
-      || m_audio_linked.exchange(true)) {
-    // One muxer audio pad per output: a second audio ES, or one arriving after
-    // the branch was retired, has nowhere to go.
+  if (m_audio_dropped.load(std::memory_order_acquire)) {
     sink_into_drop(demux_pad);
     return;
   }
+  if (m_audio_linked.load(std::memory_order_acquire)) {
+    // The branch is live. A re-describing source (an encoder restart changes its
+    // PIDs, so tsdemux announces a replacement audio pad) hands the aq sink over
+    // to the new pad: the old pad is unlinked and sunk, and the branch to the
+    // muxer is untouched. A duplicate of the pad already feeding aq is dropped.
+    GstElement* aq = gst_bin_get_by_name(GST_BIN(m_pipeline), "aq");
+    GstPad* aq_sink = aq != nullptr ? gst_element_get_static_pad(aq, "sink")
+                                    : nullptr;
+    bool ours = false;
+    if (aq_sink != nullptr && m_audio_demux_pad != nullptr) {
+      GstPad* peer = gst_pad_get_peer(m_audio_demux_pad);
+      ours = peer == aq_sink;
+      if (peer != nullptr) { gst_object_unref(peer); }
+    }
+    if (ours && m_audio_demux_pad != demux_pad) {
+      gst_pad_unlink(m_audio_demux_pad, aq_sink);
+      sink_into_drop(m_audio_demux_pad);
+      if (gst_pad_link(demux_pad, aq_sink) == GST_PAD_LINK_OK) {
+        gst_object_unref(m_audio_demux_pad);
+        m_audio_demux_pad = GST_PAD(gst_object_ref(demux_pad));
+        log(std::format("audio source re-described; retired demux pad {}\n",
+                        GST_PAD_NAME(demux_pad) != nullptr ? GST_PAD_NAME(demux_pad)
+                                                           : "?"));
+      } else {
+        sink_into_drop(demux_pad);
+      }
+    } else {
+      sink_into_drop(demux_pad);
+    }
+    if (aq_sink != nullptr) { gst_object_unref(aq_sink); }
+    if (aq != nullptr) { gst_object_unref(aq); }
+    return;
+  }
+  m_audio_linked.store(true, std::memory_order_release);
 
   GstElement* aq = gst_bin_get_by_name(GST_BIN(m_pipeline), "aq");
   GstElement* acaps = gst_bin_get_by_name(GST_BIN(m_pipeline), "acaps");
@@ -2068,6 +2732,16 @@ auto output::feed_transcode(bool& video_caps_set) -> bool
     m_feed.since = std::chrono::steady_clock::now();
   }
 
+  // Audio must keep flowing while the video appsrc is at its cap. The muxer
+  // (splitmuxsink/flvmux) holds video until every stream reaches the fragment
+  // boundary, so a stalled audio branch pins video, which fills this appsrc and
+  // blocks the feed below -- and if that block also stopped audio, the muxer
+  // could never be unblocked: a deadlock. Pumping audio first and again inside
+  // the wait keeps the stream the muxer is waiting on moving.
+  if (!pump_audio()) {
+    return false;
+  }
+
   if (level >= cap)
   {
     // Backpressure, not a fixed pause: wait for a buffer to leave the appsrc
@@ -2087,41 +2761,12 @@ auto output::feed_transcode(bool& video_caps_set) -> bool
     }
   }
 
-  // Audio first: the audio source is what proves an audio stream exists, so the
-  // muxer's audio pad is linked as early as possible. A source with no audio
-  // simply never links one. In ES mode the AUs come from the audio es_ring
-  // rather than from the ts_ring this output would otherwise demux itself.
-  if (m_audio_appsrc != nullptr
-      && !m_audio_dropped.load(std::memory_order_acquire)) {
-    if (m_es_audio_consumer >= 0) {
-      if (!feed_es_audio()) {
-        return false;
-      }
-    } else {
-      std::vector<uint8_t> abuf(k_read_chunk);
-      for (;;) {
-        const std::size_t agot = m_ring.read(
-            m_consumer, abuf.data(), abuf.size(), std::chrono::milliseconds(0));
-        if (agot == 0) {
-          break;
-        }
-        GstBuffer* gbuf = gst_buffer_new_allocate(nullptr, agot, nullptr);
-        gst_buffer_fill(gbuf, 0, abuf.data(), agot);
-        if (gst_app_src_push_buffer(GST_APP_SRC(m_audio_appsrc), gbuf)
-            != GST_FLOW_OK)
-        {
-          break;
-        }
-        m_bytes_pushed.fetch_add(agot, std::memory_order_relaxed);
-      }
-    }
-  }
-
   frame_ring::frame_meta vmeta;
   const auto read_started = std::chrono::steady_clock::now();
   const std::size_t vgot =
       m_frames->read(m_frame_consumer, vmeta, m_frame_buf.data(),
                      m_frame_buf.size(), k_read_timeout);
+
   m_feed.read_ms += std::chrono::duration<double, std::milli>(
                         std::chrono::steady_clock::now() - read_started)
                         .count();
@@ -2158,6 +2803,35 @@ auto output::feed_transcode(bool& video_caps_set) -> bool
 
   report_feed();
   return !m_stopping.load(std::memory_order_acquire);
+}
+
+// Push whatever audio the branch currently has: AUs from the audio es_ring in
+// standby mode, or raw TS chunks from the ts_ring otherwise (the branch
+// re-demuxes them itself). No-op when the branch was never attached.
+auto output::pump_audio() -> bool
+{
+  if (m_audio_appsrc == nullptr
+      || m_audio_dropped.load(std::memory_order_acquire)) {
+    return true;
+  }
+  if (m_es_audio_consumer >= 0) {
+    return feed_es_audio();
+  }
+  std::vector<uint8_t> abuf(k_read_chunk);
+  for (;;) {
+    const std::size_t agot = m_ring.read(
+        m_consumer, abuf.data(), abuf.size(), std::chrono::milliseconds(0));
+    if (agot == 0) {
+      return true;
+    }
+    GstBuffer* gbuf = gst_buffer_new_allocate(nullptr, agot, nullptr);
+    gst_buffer_fill(gbuf, 0, abuf.data(), agot);
+    if (gst_app_src_push_buffer(GST_APP_SRC(m_audio_appsrc), gbuf)
+        != GST_FLOW_OK) {
+      return true;  // flushing: the attempt's teardown handles it
+    }
+    m_bytes_pushed.fetch_add(agot, std::memory_order_relaxed);
+  }
 }
 
 // Push every audio AU the audio es_ring currently holds. Audio has no keyframe
@@ -2373,6 +3047,11 @@ auto output::wait_appsrc_drain(guint64 cap) -> bool
         return false;
     }
     m_feed_cv.wait_for(lock, std::chrono::milliseconds(50));
+    // Keep audio flowing while we hold for video to drain: the muxer may be
+    // waiting on the audio stream to close a fragment before it releases video.
+    lock.unlock();
+    pump_audio();
+    lock.lock();
   }
   return !m_stopping.load(std::memory_order_acquire);
 }
@@ -2471,23 +3150,94 @@ auto output::log_muxer_input() -> void
 auto output::set_video_caps(std::size_t frame_bytes,
                             const frame_ring::frame_meta& meta) -> void
 {
-  // Raw NV12 from the decode stage. The frame ring carries format + stride,
-  // not dimensions: width follows the line stride and height is derived from
-  // the NV12 plane layout (bytes = w*h*3/2). The encoder needs fixed
-  // width/height, so they are reconstructed here.
-  const int width = meta.stride > 0 ? meta.stride : 0;
-  const int height =
-      (meta.stride > 0)
-      ? static_cast<int>((static_cast<std::uint64_t>(frame_bytes) * 2U)
-                         / (3U * static_cast<std::uint64_t>(meta.stride)))
-      : 0;
+  // Raw NV12 from the decode stage, described in full by the ring. The decoder
+  // measures width/height/frame-rate/colour from the decoded frames; this just
+  // restates them to the encoder. Omitting the frame rate was the chunky-stream
+  // bug: without it the encoder's CBR budget divides by its own default fps and
+  // overshoots the target (measured ~2.25x at 60 fps), and the published stream
+  // declares framerate 0/1 so no player can pace it.
+  //
+  // Fall back to the old stride/byte-count reconstruction only for a producer
+  // that states no size at all (a unit harness). Real decode always fills them.
+  int width = meta.width;
+  int height = meta.height;
+  if (width <= 0 || height <= 0)
+  {
+    width = meta.stride > 0 ? meta.stride : 0;
+    height = (meta.stride > 0)
+                 ? static_cast<int>(
+                       (static_cast<std::uint64_t>(frame_bytes) * 2U)
+                       / (3U * static_cast<std::uint64_t>(meta.stride)))
+                 : 0;
+  }
   GstCaps* caps = gst_caps_new_simple("video/x-raw",
                                       "format", G_TYPE_STRING, "NV12",
                                       "width", G_TYPE_INT, width,
                                       "height", G_TYPE_INT, height,
                                       nullptr);
+  // State the frame rate the stream actually carries. Without it the encoder
+  // rate-controls against a default and the muxer publishes framerate 0/1.
+  if (meta.fps_n > 0 && meta.fps_d > 0)
+  {
+    gst_caps_set_simple(caps, "framerate", GST_TYPE_FRACTION,
+                        static_cast<gint>(meta.fps_n),
+                        static_cast<gint>(meta.fps_d), nullptr);
+  }
+  // Colorimetry is stated only when the decoder saw it: -1 is "unknown", and
+  // inventing a value is how a bt709 ingest was published as bt601.
+  if (meta.color_matrix >= 0 && meta.color_transfer >= 0
+      && meta.color_primaries >= 0 && meta.color_range >= 0)
+  {
+    GstVideoColorimetry ci {};
+    ci.matrix = static_cast<GstVideoColorMatrix>(meta.color_matrix);
+    ci.transfer = static_cast<GstVideoTransferFunction>(meta.color_transfer);
+    ci.primaries = static_cast<GstVideoColorPrimaries>(meta.color_primaries);
+    ci.range = static_cast<GstVideoColorRange>(meta.color_range);
+    gchar* text = gst_video_colorimetry_to_string(&ci);
+    if (text != nullptr && text[0] != '\0')
+    {
+      gst_caps_set_simple(caps, "colorimetry", G_TYPE_STRING, text, nullptr);
+    }
+    g_free(text);
+  }
+  if (meta.chroma_site >= 0)
+  {
+    gchar* site = gst_video_chroma_site_to_string(
+        static_cast<GstVideoChromaSite>(meta.chroma_site));
+    if (site != nullptr && site[0] != '\0')
+    {
+      gst_caps_set_simple(caps, "chroma-site", G_TYPE_STRING, site, nullptr);
+    }
+    g_free(site);
+  }
   gst_app_src_set_caps(GST_APP_SRC(m_appsrc), caps);
   gst_caps_unref(caps);
+
+  // splitmuxsink cuts an hls fragment only on a keyframe, so an hls transcode
+  // with no operator GOP segments to whatever interval the encoder defaults to
+  // (measured ~5 s against the 2 s target). One keyframe per segment makes the
+  // cut land where the segmenter asks. This is the first point where the
+  // stream's own frame rate is known, so the frame count is derived here; an
+  // operator GOP is left untouched (main.cpp warns if it does not divide the
+  // segment). A source that reports no timing (0/1) falls back to 30 fps, the
+  // rate this product publishes.
+  if (m_cfg.type == output_proto::hls && m_cfg.transcode.gop == 0)
+  {
+    GstElement* venc = m_encoder != nullptr
+        ? GST_ELEMENT(gst_object_ref(m_encoder)) : nullptr;
+    if (venc != nullptr)
+    {
+      if (has_property(venc, "key-int-max"))
+      {
+        const int fps = (meta.fps_n > 0 && meta.fps_d > 0)
+            ? static_cast<int>((meta.fps_n + meta.fps_d - 1) / meta.fps_d)
+            : 30;
+        g_object_set(venc, "key-int-max", static_cast<guint>(fps * 2),
+                     nullptr);
+      }
+      gst_object_unref(venc);
+    }
+  }
 
   // The cap is now known in frames, so it can be expressed in frames: the
   // buffer holds appsrc_cap::k_frame_span of them whatever the resolution.

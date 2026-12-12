@@ -68,7 +68,7 @@ auto main() -> int
   // pad selection to a `d.` link.
   {
     const std::string rtmp =
-        output_template(output_proto::rtmp, transcode_config {}, nullptr);
+        output_template_string(output_proto::rtmp, transcode_config {}, nullptr);
     expect(has(rtmp, "flvmux name=mux") && !has(rtmp, "name=venc"),
            "copy rtmp keeps flvmux and has no encoder");
     // Nothing links the demuxer's pads in the template: a template link joins
@@ -87,7 +87,7 @@ auto main() -> int
     expect(parses(rtmp), "copy rtmp template parses");
 
     const std::string srt =
-        output_template(output_proto::srt, transcode_config {}, nullptr);
+        output_template_string(output_proto::srt, transcode_config {}, nullptr);
     expect(has(srt, "srtsink name=osink"), "copy srt unchanged");
     expect(parses(srt), "copy srt template parses");
   }
@@ -95,7 +95,7 @@ auto main() -> int
   // h264 transcode -> RTMP: encoder + h264parse + flvmux + AAC audio branch.
   {
     const std::string tmpl =
-        output_template(output_proto::rtmp, h264, "vah264enc");
+        output_template_string(output_proto::rtmp, h264, "vah264enc");
     expect(has(tmpl, "vah264enc name=venc"), "h264 rtmp encoder");
     expect(has(tmpl, "h264parse config-interval=-1"), "h264 rtmp parser");
     expect(has(tmpl, "video/x-h264,stream-format=avc,alignment=au"),
@@ -134,7 +134,7 @@ auto main() -> int
   // h265 transcode -> RTMP: Enhanced FLV (eflvmux), NOT legacy flvmux.
   {
     const std::string tmpl =
-        output_template(output_proto::rtmp, h265, "vah265enc");
+        output_template_string(output_proto::rtmp, h265, "vah265enc");
     expect(has(tmpl, "vah265enc name=venc"), "h265 rtmp encoder");
     expect(has(tmpl, "h265parse config-interval=-1"), "h265 rtmp parser");
     expect(has(tmpl, "video/x-h265,stream-format=hvc1,alignment=au"),
@@ -147,7 +147,7 @@ auto main() -> int
   // h265 transcode -> SRT: re-encoded video to mpegtsmux (video-only).
   {
     const std::string tmpl =
-        output_template(output_proto::srt, h265, "vah265enc");
+        output_template_string(output_proto::srt, h265, "vah265enc");
     expect(has(tmpl, "mpegtsmux alignment=7"), "srt mpegtsmux");
     expect(has(tmpl, "srtsink name=osink"), "srt sink");
     expect(has(tmpl, "video/x-raw,format=NV12 ! vah265enc name=venc"),
@@ -159,7 +159,7 @@ auto main() -> int
   // h264 transcode -> RIST: substring only (see the file header note).
   {
     const std::string tmpl =
-        output_template(output_proto::rist, h264, "x264enc");
+        output_template_string(output_proto::rist, h264, "x264enc");
     expect(has(tmpl, "x264enc name=venc"), "rist encoder");
     expect(has(tmpl, "h264parse config-interval=-1"), "rist parser");
     expect(has(tmpl, "mpegtsmux alignment=7") && has(tmpl, "ristsink name=osink"),
@@ -184,8 +184,8 @@ auto main() -> int
         const char* enc = cfg.target == transcode_target::h265 ? "vah265enc"
             : cfg.target == transcode_target::h264                 ? "vah264enc"
                                                                   : nullptr;
-        expect(output_template(proto, cfg, enc, off, hls_dir)
-                   == output_template(proto, cfg, enc, {}, hls_dir),
+        expect(output_template_string(proto, cfg, enc, off, hls_dir)
+                   == output_template_string(proto, cfg, enc, {}, hls_dir),
                "the disabled path is exactly the pre-standby template");
       }
     }
@@ -195,7 +195,7 @@ auto main() -> int
     es.video_codec = codec::h264;
     es.audio = true;
 
-    const std::string rtmp = output_template(output_proto::rtmp,
+    const std::string rtmp = output_template_string(output_proto::rtmp,
                                              transcode_config {}, nullptr, es);
     std::printf("es copy rtmp: %s\n", rtmp.c_str());
     expect(!has(rtmp, "tsparse") && !has(rtmp, "tsdemux"),
@@ -214,7 +214,7 @@ auto main() -> int
     // Video-only: no audio branch at all, so flvmux never waits on it.
     es_input_spec es_video_only = es;
     es_video_only.audio = false;
-    const std::string rtmp_vo = output_template(output_proto::rtmp,
+    const std::string rtmp_vo = output_template_string(output_proto::rtmp,
                                                 transcode_config {},
                                                 nullptr, es_video_only);
     expect(!has(rtmp_vo, "appsrc name=asrc") && !has(rtmp_vo, "aacparse"),
@@ -224,7 +224,7 @@ auto main() -> int
     // HEVC copy on rtmp must use Enhanced FLV, like the transcode tier.
     es_input_spec es_hevc = es;
     es_hevc.video_codec = codec::h265;
-    const std::string rtmp_hevc = output_template(
+    const std::string rtmp_hevc = output_template_string(
         output_proto::rtmp, transcode_config {}, nullptr, es_hevc);
     expect(has(rtmp_hevc, "h265parse config-interval=-1")
                && has(rtmp_hevc, "video/x-h265,stream-format=hvc1,alignment=au")
@@ -234,7 +234,7 @@ auto main() -> int
     expect(parses(rtmp_hevc), "es copy rtmp h265 template parses");
 
     const std::string srt =
-        output_template(output_proto::srt, transcode_config {}, nullptr, es);
+        output_template_string(output_proto::srt, transcode_config {}, nullptr, es);
     std::printf("es copy srt: %s\n", srt.c_str());
     expect(!has(srt, "tsparse") && !has(srt, "tsdemux"),
            "es copy srt has no demuxer of its own");
@@ -246,7 +246,7 @@ auto main() -> int
     expect(parses(srt), "es copy srt template parses");
 
     const std::string rist =
-        output_template(output_proto::rist, transcode_config {}, nullptr, es);
+        output_template_string(output_proto::rist, transcode_config {}, nullptr, es);
     std::printf("es copy rist: %s\n", rist.c_str());
     expect(!has(rist, "tsparse") && !has(rist, "tsdemux"),
            "es copy rist has no demuxer of its own");
@@ -256,7 +256,7 @@ auto main() -> int
 
     // Transcode rtmp: video still from the frame ring, audio from the es_ring.
     const std::string tr =
-        output_template(output_proto::rtmp, h264, "vah264enc", es);
+        output_template_string(output_proto::rtmp, h264, "vah264enc", es);
     std::printf("es transcode rtmp: %s\n", tr.c_str());
     expect(!has(tr, "tsparse") && !has(tr, "tsdemux"),
            "es transcode rtmp runs no per-output demuxer");
@@ -268,8 +268,8 @@ auto main() -> int
 
     // A transcode srt/rist output is video-only either way: the ES flag must
     // not change its string.
-    expect(output_template(output_proto::srt, h265, "vah265enc", es)
-               == output_template(output_proto::srt, h265, "vah265enc"),
+    expect(output_template_string(output_proto::srt, h265, "vah265enc", es)
+               == output_template_string(output_proto::srt, h265, "vah265enc"),
            "es transcode srt is unchanged (video-only)");
   }
 
@@ -286,7 +286,7 @@ auto main() -> int
         + "/%05d.ts max-size-time=2000000000";
 
     // ts copy, H.264: the rtmp copy shape with the segmenter as its carrier.
-    const std::string ts_h264 = output_template(
+    const std::string ts_h264 = output_template_string(
         output_proto::hls, transcode_config {}, nullptr, {}, spool);
     std::printf("hls ts copy h264: %s\n", ts_h264.c_str());
     expect(has(ts_h264, "! tsparse set-timestamps=true alignment=7 ! tsdemux "
@@ -310,7 +310,7 @@ auto main() -> int
     // ts copy, H.265: the same chain with h265parse — the copy path carries
     // HEVC into MPEG-TS untouched.
     const es_input_spec src_h265 {false, codec::h265, false};
-    const std::string ts_h265 = output_template(
+    const std::string ts_h265 = output_template_string(
         output_proto::hls, transcode_config {}, nullptr, src_h265, spool);
     std::printf("hls ts copy h265: %s\n", ts_h265.c_str());
     expect(has(ts_h265, "queue name=vq ! h265parse config-interval=-1 "
@@ -326,7 +326,7 @@ auto main() -> int
     es_h264.enabled = true;
     es_h264.video_codec = codec::h264;
     es_h264.audio = true;
-    const std::string es_copy = output_template(
+    const std::string es_copy = output_template_string(
         output_proto::hls, transcode_config {}, nullptr, es_h264, spool);
     std::printf("hls es copy: %s\n", es_copy.c_str());
     expect(!has(es_copy, "tsparse") && !has(es_copy, "tsdemux"),
@@ -344,32 +344,33 @@ auto main() -> int
 
     // Transcode, H.264 and H.265: the existing decode -> convert -> encode
     // chain, then the target's parser and the segmenter.
-    const std::string tr_h264 = output_template(
+    const std::string tr_h264 = output_template_string(
         output_proto::hls, h264, "vah264enc", {}, spool);
     std::printf("hls transcode h264: %s\n", tr_h264.c_str());
     expect(has(tr_h264, "video/x-raw,format=NV12 ! vah264enc name=venc"),
            "hls transcode h264 pins the encoder input to NV12");
     expect(has(tr_h264, "vah264enc name=venc ! h264parse config-interval=-1 "
-                        "! hsink.video"),
-           "hls transcode h264 re-parses into the segmenter");
+                        "! video/x-h264,stream-format=byte-stream"),
+           "hls transcode h264 re-parses into byte-stream for mpegtsmux");
+    expect(has(tr_h264, "! hsink.video"), "hls transcode h264 ends at hsink");
     expect(has(tr_h264, "tsdemux name=ad") && has(tr_h264, "avdec_aac")
                && has(tr_h264, "avenc_aac"),
            "hls transcode re-encodes the ts_ring audio into the segmenter");
     expect(has(tr_h264, segmenter), "hls transcode h264 ends in the segmenter");
     expect(parses(tr_h264), "hls transcode h264 template parses");
 
-    const std::string tr_h265 = output_template(
+    const std::string tr_h265 = output_template_string(
         output_proto::hls, h265, "vah265enc", {}, spool);
     std::printf("hls transcode h265: %s\n", tr_h265.c_str());
     expect(has(tr_h265, "vah265enc name=venc ! h265parse config-interval=-1 "
-                        "! hsink.video"),
-           "hls transcode h265 stays HEVC");
+                        "! video/x-h265,stream-format=byte-stream"),
+           "hls transcode h265 stays HEVC in byte-stream");
     expect(!has(tr_h265, "h264parse"), "hls transcode h265 never uses h264parse");
     expect(has(tr_h265, segmenter), "hls transcode h265 ends in the segmenter");
     expect(parses(tr_h265), "hls transcode h265 template parses");
 
     // ES transcode: video from the frame ring, audio AUs from the es_ring.
-    const std::string es_tr = output_template(
+    const std::string es_tr = output_template_string(
         output_proto::hls, h264, "vah264enc", es_h264, spool);
     expect(!has(es_tr, "tsdemux") && has(es_tr, "appsrc name=asrc")
                && has(es_tr, "avdec_aac"),
@@ -392,7 +393,7 @@ auto main() -> int
     // A segmenter with nowhere to write is no template at all: build_pipeline
     // reports it as a failed attempt rather than handing gst_parse_launch a
     // graph that writes to an unconfigured path.
-    expect(output_template(output_proto::hls, transcode_config {}, nullptr,
+    expect(output_template_string(output_proto::hls, transcode_config {}, nullptr,
                            {}, "")
                .empty(),
            "an hls template without a spool directory is empty");
@@ -400,7 +401,7 @@ auto main() -> int
 
   // Decoder stage templates.
   {
-    const std::string av1 = decoder_template(codec::av1, "av1parse", "vaav1dec");
+    const std::string av1 = decoder_template_string(codec::av1, "av1parse", "vaav1dec");
     expect(has(av1, "av1parse") && has(av1, "vaav1dec"),
            "av1 decoder elements");
     expect(has(av1, "video/x-raw,format=NV12")
@@ -418,7 +419,7 @@ auto main() -> int
     // The parser's output is pinned to the decoder's own sink caps: h264parse
     // must produce the access-unit alignment vah264dec declares.
     const std::string h264d =
-        decoder_template(codec::h264, "h264parse", "vah264dec");
+        decoder_template_string(codec::h264, "h264parse", "vah264dec");
     expect(has(h264d, "h264parse ! video/x-h264,alignment=au ! vah264dec"),
            "h264 decoder chain pins the decoder's alignment");
     // A decoder that declares no single-value field gets no caps filter at all.
@@ -429,7 +430,7 @@ auto main() -> int
     // ES input mode (standby enabled): the stage's one demux already ran, so
     // the decode stage must not demux again.
     const std::string esd =
-        decoder_es_template(codec::h264, "h264parse", "vah264dec");
+        decoder_es_template_string(codec::h264, "h264parse", "vah264dec");
     std::printf("es decoder: %s\n", esd.c_str());
     expect(!has(esd, "tsparse") && !has(esd, "tsdemux"),
            "the es decoder template demuxes nothing");
@@ -444,7 +445,7 @@ auto main() -> int
     expect(parses(esd), "es decoder template parses");
 
     const std::string esd_av1 =
-        decoder_es_template(codec::av1, "av1parse", "av1dec");
+        decoder_es_template_string(codec::av1, "av1parse", "av1dec");
     expect(has(esd_av1, "caps=video/x-av1"), "es av1 decoder declares video/x-av1");
   }
 

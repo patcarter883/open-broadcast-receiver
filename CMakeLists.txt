@@ -81,6 +81,7 @@ find_package(PkgConfig REQUIRED)
     pkg_search_module(gstreamer-video REQUIRED IMPORTED_TARGET gstreamer-video-1.0>=1.28)
 
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/lib)
+add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/pipeline)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/fanout)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/receive)
 add_subdirectory(${CMAKE_CURRENT_LIST_DIR}/source/control)

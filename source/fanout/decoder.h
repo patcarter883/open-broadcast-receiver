@@ -61,6 +61,11 @@ struct pad_targets {
   GstElement* video = nullptr;  // transcode branch: queue -> parser -> decoder
   GstElement* other = nullptr;  // funnel every non-video pad is linked into
   class decoder* owner = nullptr;  // reports a refused video pad's caps
+  // The demux pad currently feeding `video`. An encoder restart changes its
+  // PIDs, so tsdemux announces a REPLACEMENT video pad; the old one must be
+  // retired or the branch keeps a dead pad linked and decoded never advances.
+  GstPad* video_pad = nullptr;
+  std::mutex* lock = nullptr;  // serialises concurrent pad-added callbacks
 };
 
 class decoder
@@ -265,29 +270,45 @@ private:
   // a pointer to this rather than to one element, because both destinations are
   // needed to keep tsdemux flowing.
   pad_targets m_pad_targets;
+  // Serialises the demux pad-added callbacks so a re-describe cannot interleave
+  // with the first link; also owned by m_pad_targets so the callback can lock.
+  std::mutex m_pad_mutex;
   GstBus* m_bus = nullptr;
   // Monotonic timeline for the frames this stage publishes; survives decoder
   // rebuilds so a re-attempt never rewinds the destination's clock.
   pts_synth m_pts;
 };
 
-// Build the gst_parse_launch template for the decode stage. `source_parser`
-// and `decoder` are the concrete element names chosen from the shared
-// alternatives lists (lib.h). Exposed so the full-lane test can assert and
-// parse-launch the exact string used.
+// Build the decode stage: appsrc -> tsparse -> tsdemux -> (pad-added routing)
+// -> vqueue -> parser -> decoder -> NV12 appsink, with the drop funnel sinking
+// every non-video demux pad. `source_parser` and `decoder` are the concrete
+// element names chosen from the shared alternatives lists (lib.h). The demuxer
+// is deliberately left unlinked: build_pipeline() routes its src pads by caps,
+// so no template link can hand the audio pad to the video branch. Returns the
+// assembled pipeline (the caller owns it) or nullptr with `err` set.
 auto decoder_template(codec in_codec,
                       const char* source_parser,
-                      const char* decoder) -> std::string;
+                      const char* decoder,
+                      std::string& err) -> GstElement*;
 
 // The ES-input counterpart of decoder_template (standby enabled): appsrc ->
 // queue -> parser -> decoder -> NV12 appsink, with no tsparse and no tsdemux.
 // The demux already happened once in the standby stage, so this stage is handed
-// compressed access units and only parses/decodes them. Exposed so the
-// full-lane test can assert the absence of the demux elements and
-// parse-launch the exact string.
+// compressed access units and only parses/decodes them. Returns the assembled
+// pipeline or nullptr with `err` set.
 auto decoder_es_template(codec in_codec,
                          const char* source_parser,
-                         const char* decoder) -> std::string;
+                         const char* decoder,
+                         std::string& err) -> GstElement*;
+
+// The string mirrors of the two templates above, retained for tests that reason
+// about the description text. The build functions are the product's path.
+auto decoder_template_string(codec in_codec,
+                             const char* source_parser,
+                             const char* decoder) -> std::string;
+auto decoder_es_template_string(codec in_codec,
+                                const char* source_parser,
+                                const char* decoder) -> std::string;
 
 // The caps `decoder` declares on its sink pad, reduced to the fields it fixes
 // to a single value (vaav1dec: profile=main, alignment=frame; av1dec:

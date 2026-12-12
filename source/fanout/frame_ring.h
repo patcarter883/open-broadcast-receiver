@@ -55,9 +55,16 @@ public:
   // flags bit 0: the frame is a keyframe (IDR / sync point).
   static constexpr std::uint32_t k_flag_keyframe = 1U;
 
-  // POD frame descriptor. `format`/`stride` are opaque integers owned by the
-  // producer's pipeline (e.g. a GstVideoFormat value) — the ring never
-  // interprets them. `size` is filled by write() from the payload length.
+  // POD frame descriptor. The integers are opaque to the ring: it never
+  // interprets them, it only carries what the consumer needs to hand these
+  // bytes to an encoder as a complete, correctly-described frame. `size` is
+  // filled by write() from the payload length.
+  //
+  // The width/height/rate/colour fields exist because a transcode output used
+  // to reconstruct a frame's description from `stride` alone and got most of it
+  // wrong: no frame rate (so the encoder's CBR budget divided by its default
+  // fps and overshot the target), guessed dimensions from a NV12 byte count,
+  // and default colourimetry. That produced a chunky, overshooting stream.
   struct frame_meta
   {
     std::uint64_t pts = 0;      // presentation timestamp (producer timebase)
@@ -66,6 +73,19 @@ public:
     std::int32_t format = 0;    // opaque pixel-format id
     std::int32_t stride = 0;    // bytes per row; 0 if planar/unknown
     std::uint32_t size = 0;     // payload bytes (set by write)
+    std::int32_t width = 0;     // frame width in pixels; 0 if unknown
+    std::int32_t height = 0;    // frame height in pixels; 0 if unknown
+    std::int32_t fps_n = 0;     // frame-rate numerator; 0 if unknown
+    std::int32_t fps_d = 0;     // frame-rate denominator; 0 if unknown
+    // Colour description as opaque integers (GstVideoColorMatrix/Transfer/
+    // ColorPrimaries/Range/ChromaSite values), -1 when the caps did not state
+    // it. The consumer rebuilds the matching cap fields from these; -1 is
+    // "leave it to the encoder" rather than "assert a wrong default".
+    std::int32_t color_matrix = -1;
+    std::int32_t color_transfer = -1;
+    std::int32_t color_primaries = -1;
+    std::int32_t color_range = -1;
+    std::int32_t chroma_site = -1;
     auto operator==(const frame_meta&) const -> bool = default;
   };
 

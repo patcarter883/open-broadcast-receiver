@@ -110,14 +110,15 @@ esac
 # will only accept H.265 live via enhanced RTMP -- so the H.265-to-YouTube route
 # requires the node to set OBR_ALLOW_ENHANCED_RTMP.
 [ -n "${OBR_ALLOW_ENHANCED_RTMP:-}" ] && set -- "$@" --allow-enhanced-rtmp
-# Standby slate. The node sets OBR_STANDBY=1 when the plan wants a slate on
-# air; anything but an explicit 0/false forces it on (absent included, so a
-# node that predates the variable keeps the slate). OBR_STANDBY=0 is the
-# operator kill switch: --no-standby beats both the /start body and the
-# default. The brand image is a path inside this container.
+# Standby slate. The receiver builds the slate only when the /start body carries
+# standby.enabled AND the operator has not switched it off. OBR_STANDBY=0/false is
+# the operator kill switch (--no-standby beats the body); the node's OBR_STANDBY=1
+# only says a slate IS wanted, so the body's own standby.enabled decides. Seeding
+# from the body -- not forcing -- is what lets the encoder's slate toggle reach
+# the receiver. The brand image is a path inside this container.
 case "$(printf '%s' "${OBR_STANDBY:-}" | tr '[:upper:]' '[:lower:]')" in
-  0 | false) set -- "$@" --no-standby ;;
-  *)         set -- "$@" --standby-slate ;;
+  0 | false | off | no) set -- "$@" --no-standby ;;
+  *)                    ;;
 esac
 [ -n "${OBR_STANDBY_BRAND:-}" ] && set -- "$@" --standby-brand "$OBR_STANDBY_BRAND"
 

@@ -288,6 +288,11 @@ private:
   // Push every audio AU the audio es_ring currently holds into `asrc`. Returns
   // false when the appsrc rejected a buffer (pipeline flushing).
   auto feed_es_audio() -> bool;
+  // Push whatever audio the branch has (es_ring AUs in standby, else raw ts_ring
+  // chunks). No-op when no audio branch is attached. Called from the feed loop
+  // and again during the video backpressure wait, so a muxer holding video for
+  // the audio stream cannot deadlock the feed.
+  auto pump_audio() -> bool;
   // ES mode: link acaps to the muxer's audio pad, without a demux pad to wait
   // on. The audio es_ring is what says audio exists, so this runs at build time
   // (the ts path defers it to tsdemux's pad-added, where the TS is the evidence).
@@ -308,6 +313,11 @@ private:
   // muxer's audio pad for it. Called from demux_pad_added(), i.e. only when the
   // TS actually carries an audio stream.
   auto attach_audio_branch(GstPad* demux_pad) -> void;
+  // Links the source TS's video pad to `vq`. A re-describing source announces a
+  // replacement video pad (an encoder restart changes its PIDs); the stale pad
+  // the branch holds is unlinked and sunk first, so the live pad takes over.
+  // Returns true when `pad` is now the branch's video source.
+  auto attach_video_branch(GstPad* demux_pad) -> bool;
   // Sinks a demux src pad the output does not consume into the drop funnel, so
   // it cannot fail the pipeline with not-linked.
   auto sink_into_drop(GstPad* pad) -> void;
@@ -389,6 +399,9 @@ private:
   std::string m_hls_spool;
   GstElement* m_appsrc = nullptr;        // video appsrc ("osrc")
   GstElement* m_audio_appsrc = nullptr;  // transcode audio appsrc ("asrc")
+  // Transcode outputs only: the encoder the graph created ("venc"), cached from
+  // build so retuning and probe attachment need no by-name lookup. Owns a ref.
+  GstElement* m_encoder = nullptr;
   GstBus* m_bus = nullptr;
 
   std::atomic<run_state> m_state {run_state::starting};
@@ -428,6 +441,11 @@ private:
   std::mutex m_audio_mutex;
   GstPad* m_audio_demux_pad = nullptr;  // demux audio pad -> aq (owned ref)
   GstPad* m_audio_mux_pad = nullptr;    // acaps src -> mux audio (owned ref)
+  // Guards the video branch's pad. A re-describing source announces a new video
+  // pad from tsdemux's streaming thread while the worker may be tearing the
+  // pipeline down, so the retire-and-relink runs under this lock.
+  std::mutex m_video_mutex;
+  GstPad* m_video_demux_pad = nullptr;  // demux video pad -> vq (owned ref)
   std::atomic<int64_t> m_running_since_ms {0};  // steady ms; 0 = not running
 
   // Transcode feed accounting, reported once every k_feed_stats_period. It
@@ -507,11 +525,31 @@ private:
 // segments into (hls_spool_dir below); it is ignored by every other proto and
 // an empty one yields an empty template, because a segmenter with nowhere to
 // write cannot be built.
+// Build an output pipeline element-by-element (see output.cpp). `es` selects
+// the standby-enabled shape; `hls_dir` is the per-output spool directory the
+// hls shapes segment into. Returns the assembled pipeline (the caller owns it)
+// or nullptr with `err` set. The sink is created unconfigured (name=osink); its
+// connect properties are set by the caller, so nothing secret is ever part of
+// the graph. `out_encoder`, when non-null, receives the transcode encoder the
+// graph created (nullptr for copy/es shapes), so the caller can retune it or
+// attach probes without a by-name lookup.
 auto output_template(output_proto proto,
                      const transcode_config& transcode,
                      const char* encoder,
-                     const es_input_spec& es = {},
-                     const std::string& hls_dir = {}) -> std::string;
+                     const es_input_spec& es,
+                     const std::string& hls_dir,
+                     std::string& err,
+                     GstElement** out_encoder = nullptr) -> GstElement*;
+
+// The string form of the same shapes, retained for tests that reason about the
+// description text (the audio-framing contract, "no demuxer of its own", ...).
+// output_template() is the product's build path; pipeline_build_test holds this
+// mirror and the builder in step.
+auto output_template_string(output_proto proto,
+                            const transcode_config& transcode,
+                            const char* encoder,
+                            const es_input_spec& es = {},
+                            const std::string& hls_dir = {}) -> std::string;
 
 // The spool directory of an hls output:
 // <temp_directory_path>/obr-hls/<output id>. Ephemeral by design — it holds the
