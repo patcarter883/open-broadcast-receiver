@@ -24,6 +24,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <format>
 #include <mutex>
@@ -746,6 +747,187 @@ auto main() -> int
     }
     pid_stage.stop();
     restarted_sink.stop();
+  }
+
+  // ---- 7. a source re-describes WHILE the slate is active ----------------
+  // Production runs with a slate, and an encoder restart re-describes the
+  // source mid-stream. Section 6 proved the no-slate case; this is the
+  // combination that was on air when the live session aborted:
+  //   gst_base_parse_handle_buffer: assertion failed: (*skip == 0 || *flushed == 0)
+  // The slate's own parser keeps running into the selector while the live
+  // branch's parser retires a dead pad and takes a re-described one; the parser
+  // must not be handed a discontinuous stream without being reset first.
+  {
+    const auto third_a = dir / "fixture-re-a.ts";
+    const auto third_b = dir / "fixture-re-b.ts";
+    if (!make_ts(third_a, 0x100, 0x110)
+        || !make_ts(third_b, 0x200, 0x210)) {
+      return 1;
+    }
+    std::vector<std::uint8_t> a_bytes;
+    std::vector<std::uint8_t> b_bytes;
+    if (!read_file(third_a, a_bytes) || !read_file(third_b, b_bytes)) {
+      return 1;
+    }
+
+    es_ring v_ring {es_ring::size_for_bps(1500)};
+    es_ring a_ring {es_ring::size_for_bps(192)};
+    ts_ring r_ring {ts_ring::size_for_bandwidth(2000)};
+    const int v_con = v_ring.add_consumer();
+    const int a_con = a_ring.add_consumer();
+    collector re_sink {v_ring, v_con, a_ring, a_con};
+
+    standby::stage_config re_cfg;
+    re_cfg.in_codec = "h264";
+    re_cfg.width = k_width;
+    re_cfg.height = k_height;
+    re_cfg.fps = k_fps;
+    re_cfg.slate_video_es = slate->video_path;
+    re_cfg.slate_audio_es = slate->audio_path;
+    re_cfg.live_gap_ms = 200;
+    re_cfg.live_hold_ms = 1000;
+    re_cfg.max_gap_ms = 4000;
+    re_cfg.video_ring = &v_ring;
+    re_cfg.audio_ring = &a_ring;
+    re_cfg.input = &r_ring;
+
+    standby::stage re_stage {[](const std::string& line) {
+      std::fprintf(stderr, "%s\n", line.c_str());
+    }};
+    expect(re_stage.start(re_cfg), "the slate re-describe stage starts");
+    re_sink.start();
+
+    std::atomic<bool> done {false};
+    std::thread source {[&] {
+      constexpr std::size_t k_chunk = 7 * 188;
+      auto play = [&](const std::vector<std::uint8_t>& data) {
+        const auto per_chunk = std::chrono::nanoseconds(
+            (static_cast<std::int64_t>(k_frames) * k_frame_ns)
+            / static_cast<std::int64_t>(data.size() / k_chunk));
+        for (std::size_t pos = 0; pos + k_chunk <= data.size() && !done.load();
+             pos += k_chunk) {
+          r_ring.write(data.data() + pos, k_chunk);
+          std::this_thread::sleep_for(per_chunk);
+        }
+      };
+      play(a_bytes);  // stream A
+      // Starve so the stage switches to the slate, then re-describe with B.
+      std::this_thread::sleep_for(1500ms);
+      const auto deadline = std::chrono::steady_clock::now() + 6s;
+      while (std::chrono::steady_clock::now() < deadline && !done.load()) {
+        play(b_bytes);  // stream B -- PIDs changed, slate active
+      }
+      done.store(true);
+    }};
+
+    expect(wait_for([&] { return re_sink.video_count() >= 3; }, 10s),
+           "stream A publishes AUs");
+    expect(wait_for([&] { return re_sink.video_count() >= 30; }, 20s),
+           "AUs keep arriving across the re-describe with the slate active");
+    done.store(true);
+    source.join();
+    re_stage.stop();
+    re_sink.stop();
+  }
+
+  // ---- 8. AV1 source re-describes WHILE the slate is active (opt-in) ------
+  // The production abort was AV1. Set STAGE_TEST_AV1_A / STAGE_TEST_AV1_B to two
+  // AV1-in-MPEG-TS files with DIFFERENT PIDs (an encoder restart). ffmpeg cannot
+  // write the AV1G registration descriptor tsdemux needs, so these are prepared
+  // out of band; the section SKIPs when the env vars are absent, keeping the
+  // default test hermetic.
+  {
+    const char* a_env = std::getenv("STAGE_TEST_AV1_A");
+    const char* b_env = std::getenv("STAGE_TEST_AV1_B");
+    if (a_env == nullptr || b_env == nullptr) {
+      std::fprintf(stderr, "  (section 8 skipped: set STAGE_TEST_AV1_A/B)\n");
+    } else {
+      std::vector<std::uint8_t> a_bytes;
+      std::vector<std::uint8_t> b_bytes;
+      if (!read_file(a_env, a_bytes) || !read_file(b_env, b_bytes)) {
+        return skip("could not read the AV1 fixtures");
+      }
+      // AV1 slate: render it in the session codec the live branch will carry.
+      standby::slate_request av1_req;
+      av1_req.codec = "av1";
+      av1_req.width = k_width;
+      av1_req.height = k_height;
+      av1_req.fps = k_fps;
+      av1_req.bitrate_kbps = 400;
+      av1_req.out_dir = (dir / "slate-av1").string();
+      std::string av1_slate_err;
+      const auto av1_slate = standby::render_slate(av1_req, av1_slate_err);
+      if (!av1_slate.has_value()) {
+        return skip("could not render the AV1 slate: " + av1_slate_err);
+      }
+
+      es_ring v_ring {es_ring::size_for_bps(1500)};
+      es_ring a_ring {es_ring::size_for_bps(192)};
+      ts_ring r_ring {ts_ring::size_for_bandwidth(2000)};
+      const int v_con = v_ring.add_consumer();
+      const int a_con = a_ring.add_consumer();
+      collector av1_sink {v_ring, v_con, a_ring, a_con};
+
+      standby::stage_config av1_cfg;
+      av1_cfg.in_codec = "av1";
+      av1_cfg.width = k_width;
+      av1_cfg.height = k_height;
+      av1_cfg.fps = k_fps;
+      av1_cfg.slate_video_es = av1_slate->video_path;
+      av1_cfg.slate_audio_es = av1_slate->audio_path;
+      av1_cfg.live_gap_ms = 200;
+      av1_cfg.live_hold_ms = 1000;
+      av1_cfg.max_gap_ms = 4000;
+      av1_cfg.video_ring = &v_ring;
+      av1_cfg.audio_ring = &a_ring;
+      av1_cfg.input = &r_ring;
+
+      standby::stage av1_stage {[](const std::string& line) {
+        std::fprintf(stderr, "%s\n", line.c_str());
+      }};
+      expect(av1_stage.start(av1_cfg), "the AV1 slate stage starts");
+      av1_sink.start();
+
+      std::atomic<bool> done {false};
+      std::thread source {[&] {
+        // Cut stream A MID-PES (not on a 188-byte boundary and not at EOS): this
+        // is what a real encoder restart does -- the parser is left holding a
+        // partial frame from A when B re-describes, and B's first buffer is
+        // discontinuous, so av1parse sets both skip and flush in one handle_frame
+        // and GStreamer aborts (gstbaseparse: *skip == 0 || *flushed == 0).
+        const std::size_t cut = ((a_bytes.size() / 2) / 188) * 188 - 94;
+        auto play_part = [&](const std::vector<std::uint8_t>& data,
+                             std::size_t len, bool mid) {
+          std::size_t pos = 0;
+          for (; pos + 7 * 188 <= len && !done.load(); pos += 7 * 188) {
+            r_ring.write(data.data() + pos, 7 * 188);
+            std::this_thread::sleep_for(
+                std::chrono::nanoseconds(188 * 7 * 8 * 20));
+          }
+          if (mid && pos < len) {
+            r_ring.write(data.data() + pos, len - pos);  // the partial tail
+            std::this_thread::sleep_for(std::chrono::nanoseconds(188 * 8 * 20));
+          }
+        };
+        play_part(a_bytes, cut, /*mid=*/true);  // stream A, truncated mid-PES
+        std::this_thread::sleep_for(600ms);     // brief gap -> slate
+        const auto deadline = std::chrono::steady_clock::now() + 8s;
+        while (std::chrono::steady_clock::now() < deadline && !done.load()) {
+          play_part(b_bytes, b_bytes.size(), /*mid=*/false);  // B re-describes
+        }
+        done.store(true);
+      }};
+
+      expect(wait_for([&] { return av1_sink.video_count() >= 5; }, 15s),
+             "AV1 AUs publish from stream A");
+      expect(wait_for([&] { return av1_sink.video_count() >= 40; }, 25s),
+             "AV1 AUs keep arriving across the re-describe with the slate "
+             "active (no abort)");
+      done.store(true);
+      source.join();
+      av1_stage.stop();
+      av1_sink.stop();
+    }
   }
 
   std::filesystem::remove_all(dir, ec);

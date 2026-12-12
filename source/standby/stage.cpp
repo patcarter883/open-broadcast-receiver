@@ -711,40 +711,30 @@ auto stage::link_demux_pad(GstPad* pad) -> void
     return;
   }
   // A re-describing source (an encoder restart changes its PIDs, so tsdemux
-  // announces a REPLACEMENT pad) would otherwise leave the branch holding the
-  // dead pad: `!is_linked` is false, so the live replacement is silently
-  // dropped and the branch freezes while demux keeps announcing new pads. Retire
-  // the stale pad (unlink, sink into the drop funnel) and hand the branch to the
-  // newest pad instead.
-  if (held != pad && gst_pad_is_linked(sink) && held != nullptr) {
-    GstPad* peer = gst_pad_get_peer(held);
-    const bool holds_ours = peer == sink;
-    if (peer != nullptr) {
-      gst_object_unref(peer);
-    }
-    if (holds_ours) {
-      gst_pad_unlink(held, sink);
-      if (drop != nullptr) {
-        GstPad* fsink = gst_element_request_pad_simple(drop, "sink_%u");
-        if (fsink != nullptr) {
-          gst_pad_link(held, fsink);
-          gst_object_unref(fsink);
-        }
-      }
-      note(std::format("stage: source re-described; retired demux pad {}",
+  // announces a REPLACEMENT pad) leaves the branch holding the dead pad: h264's
+  // parser survives a re-point, but AV1's does not -- it still holds a partial
+  // OBU from the old stream, and the new stream's first buffer is discontinuous,
+  // so av1parse sets both skip and flush in one handle_frame and GStreamer aborts
+  // the process. A pad swap cannot make the parser forget the old stream; only a
+  // rebuild of the demux/parse/select chain can (stage.h rebuild() says exactly
+  // this). So a re-describe raises a rebuild request instead of performing a
+  // surgical relink, and the maintenance thread tears the chain down and rebuilds
+  // it with the rings and timeline intact. The pad callback runs on tsdemux's
+  // streaming thread, so it may not join the feed thread or destroy the pipeline
+  // itself.
+  if (held != nullptr && held != pad && gst_pad_is_linked(sink)) {
+    if (!m_rebuild_requested.exchange(true, std::memory_order_acq_rel)) {
+      note(std::format("stage: source re-described ({}); rebuilding the "
+                       "demux/parse chain",
                        GST_PAD_NAME(held) != nullptr ? GST_PAD_NAME(held) : "?"));
-      gst_object_unref(held);
-      held = nullptr;
     }
-  }
-  if (!gst_pad_is_linked(sink) && gst_pad_link(pad, sink) == GST_PAD_LINK_OK) {
-    note("stage: routed a demux pad to its branch");
-  } else if (held != pad) {
     gst_object_unref(sink);
     return;
   }
-  if (held != pad) {
-    if (held != nullptr) {
+  // First link (or a branch that has never been linked): take it.
+  if (!gst_pad_is_linked(sink) && gst_pad_link(pad, sink) == GST_PAD_LINK_OK) {
+    note("stage: routed a demux pad to its branch");
+    if (held != nullptr && held != pad) {
       gst_object_unref(held);
     }
     held = GST_PAD(gst_object_ref(pad));
@@ -989,6 +979,35 @@ auto stage::stop_feed() -> void
   }
 }
 
+auto stage::start_maint() -> void
+{
+  m_maint_stopping.store(false, std::memory_order_release);
+  m_maint = std::thread(&stage::maint_loop, this);
+}
+
+auto stage::stop_maint() -> void
+{
+  m_maint_stopping.store(true, std::memory_order_release);
+  if (m_maint.joinable()) {
+    // An in-flight rebuild() finishes first; it is not blocked on anything this
+    // caller holds, because stop() joins this thread BEFORE taking m_state_mutex.
+    m_maint.join();
+  }
+}
+
+auto stage::maint_loop() -> void
+{
+  while (!m_maint_stopping.load(std::memory_order_acquire)) {
+    if (m_rebuild_requested.load(std::memory_order_acquire)) {
+      // Cleared before rebuilding: a re-describe that arrives DURING the rebuild
+      // re-raises the flag and gets its own (idempotent) rebuild afterwards.
+      m_rebuild_requested.store(false, std::memory_order_release);
+      rebuild();
+    }
+    std::this_thread::sleep_for(k_idle_sleep);
+  }
+}
+
 auto stage::start_loopers() -> bool
 {
   m_slate_ready.store(false, std::memory_order_release);
@@ -1101,6 +1120,7 @@ auto stage::start(const stage_config& cfg) -> bool
   start_loopers();
   start_feed();
   m_running.store(true, std::memory_order_release);
+  start_maint();
   m_desired_slate.store(false, std::memory_order_relaxed);
   set_slate(m_slate_ready.load(std::memory_order_acquire));  // a slate starts on it
   note(std::format("stage: started ({}x{} @ {} fps, slate {})", cfg.width,
@@ -1112,6 +1132,9 @@ auto stage::start(const stage_config& cfg) -> bool
 
 auto stage::stop() -> void
 {
+  // Join the maintenance thread BEFORE taking m_state_mutex: an in-flight
+  // rebuild() holds that mutex, so joining under it would deadlock.
+  stop_maint();
   std::lock_guard<std::mutex> guard(m_state_mutex);
   if (!m_running.load(std::memory_order_acquire) && m_pipeline == nullptr
       && m_consumer < 0) {

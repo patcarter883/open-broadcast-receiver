@@ -181,6 +181,9 @@ private:
   auto start_loopers() -> bool;
   auto stop_loopers() -> void;
   auto feed_loop() -> void;
+  auto start_maint() -> void;
+  auto stop_maint() -> void;
+  auto maint_loop() -> void;
 
   auto publish(GstPadProbeInfo* info, bool video) -> GstPadProbeReturn;
   auto video_branches_agree() -> bool;
@@ -256,6 +259,20 @@ private:
   int m_consumer = -1;
   std::thread m_feed;
   std::atomic<bool> m_feed_stopping {false};
+
+  // A re-describe (an encoder restart changes its PIDs, so tsdemux announces a
+  // replacement pad) cannot be handled by re-pointing the branch at the new pad:
+  // the branch's parser still holds a partial frame from the OLD stream, and the
+  // first buffer of the NEW stream is discontinuous, so the parser sets both
+  // skip and flush in one handle_frame and GStreamer aborts the process
+  // (gstbaseparse g_assert(*skip == 0 || *flushed == 0)). The parser must be torn
+  // down and rebuilt -- stage.h's rebuild()docstring is exactly this case. The
+  // pad-added callback runs on tsdemux's streaming thread, where joining the feed
+  // thread and destroying the pipeline would deadlock, so it only raises this
+  // flag; a dedicated maintenance thread performs the rebuild off the media path.
+  std::atomic<bool> m_rebuild_requested {false};
+  std::thread m_maint;
+  std::atomic<bool> m_maint_stopping {false};
 
   std::atomic<bool> m_desired_slate {false};
   std::atomic<bool> m_caps_ok {true};
