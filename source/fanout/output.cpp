@@ -433,6 +433,29 @@ constexpr auto es_chain_for(codec c) -> es_video_chain
   }
 }
 
+// The caps a copy output's parser is asked to emit in front of its carrier
+// muxer. `es_chain_for().mux_caps` states the sample-entry form (h264 `avc`,
+// h265 `hvc1`), which is what flvmux/eflvmux accept. mpegtsmux -- the srt, rist
+// and hls carrier, whether fed directly or proxied by splitmuxsink -- accepts
+// only `byte-stream`, so a copy output on a TS carrier that pinned the
+// sample-entry form failed to link at build time ("no common format") and an
+// hls output retried forever writing nothing. This picks the form per carrier.
+auto es_mux_caps(codec c, bool mpegts) -> const char*
+{
+  if (!mpegts) {
+    return es_chain_for(c).mux_caps;
+  }
+  switch (c) {
+    case codec::h265:
+      return "video/x-h265,stream-format=byte-stream,alignment=au";
+    case codec::av1:
+      return "video/x-av1";
+    case codec::h264:
+    default:
+      return "video/x-h264,stream-format=byte-stream,alignment=au";
+  }
+}
+
 // The element an output's audio branch requests its audio pad from. `mux` is
 // the explicit muxer of the FLV and TS templates; an hls output has none,
 // because its muxer is the segmenter's own (splitmuxsink muxer=mpegtsmux), so
@@ -734,9 +757,9 @@ auto output_template_string(output_proto proto,
             ? "! srtsink name=osink wait-for-connection=false"
             : "! ristsink name=osink";
         return std::format(
-            "{}caps={} ! {}{} ! mux. {}mpegtsmux name=mux alignment=7 {}",
-            k_es_video_appsrc, chain.appsrc_caps, chain.parser, vci, audio,
-            sink);
+            "{}caps={} ! {}{} ! {} ! mux. {}mpegtsmux name=mux alignment=7 {}",
+            k_es_video_appsrc, chain.appsrc_caps, chain.parser, vci,
+            es_mux_caps(es.video_codec, /*mpegts=*/true), audio, sink);
       }
       case output_proto::rtmp:
       case output_proto::rtmps: {
@@ -765,11 +788,12 @@ auto output_template_string(output_proto proto,
         const std::string audio = es.audio
             ? std::format("{}! {}", k_es_audio_appsrc, k_es_audio_tail)
             : std::string {};
-        return std::format("{}caps={} ! {}{} ! hsink.video {}{}",
+        return std::format("{}caps={} ! {}{} ! {} ! hsink.video {}{}",
                            k_es_video_appsrc,
                            chain.appsrc_caps,
                            chain.parser,
                            vci,
+                           es_mux_caps(es.video_codec, /*mpegts=*/true),
                            audio,
                            hls_segmenter(hls_dir));
       }
@@ -817,10 +841,11 @@ auto output_template_string(output_proto proto,
         // audio branch is attached only when the TS exposes an audio pad.
         return std::format(
             "{}! tsparse set-timestamps=true alignment=7 ! tsdemux name=d "
-            "queue name=vq ! {} config-interval=-1 ! hsink.video "
+            "queue name=vq ! {} config-interval=-1 ! {} ! hsink.video "
             "{}{}",
             k_appsrc,
             es_chain_for(es.video_codec).parser,
+            es_mux_caps(es.video_codec, /*mpegts=*/true),
             rtmp_audio_branch(false),
             hls_segmenter(hls_dir));
     }
@@ -1055,7 +1080,13 @@ auto output_template(output_proto proto,
       return nullptr;
     }
     b.set(parse, "config-interval", -1);
-    b.set_caps(vcap, "caps", chain.mux_caps);
+    // The carrier muxer decides the parser's output framing: flvmux/eflvmux
+    // take the sample-entry form, the MPEG-TS carriers (srt, rist, hls) take
+    // byte-stream. Pinning the sample-entry form for every carrier left the TS
+    // outputs unlinkable at build time ("no common format").
+    const bool mpegts = proto == output_proto::srt
+        || proto == output_proto::rist || proto == output_proto::hls;
+    b.set_caps(vcap, "caps", es_mux_caps(es.video_codec, mpegts));
     if (!b.link(osrc, parse) || !b.link(parse, vcap)) {
       b.finish(err);
       return nullptr;
@@ -1222,7 +1253,7 @@ auto output_template(output_proto proto,
         b.set(tsparse, "set-timestamps", true);
         b.set(tsparse, "alignment", 7);
         b.set(vparse, "config-interval", -1);
-        b.set_caps(vcap, "caps", chain.mux_caps);
+        b.set_caps(vcap, "caps", es_mux_caps(es.video_codec, /*mpegts=*/true));
         GstElement* hsink = add_hls_segmenter(b, hls_dir, err);
         if (hsink == nullptr
             || !b.link(osrc, tsparse) || !b.link(tsparse, demux)

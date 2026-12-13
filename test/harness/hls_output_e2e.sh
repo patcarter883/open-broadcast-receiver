@@ -7,13 +7,15 @@
 # a real AV1+AAC MPEG-TS fixture, and assert complete MPEG-TS segments are
 # uploaded.
 #
-# This catches the weekend failure class: an hls output whose transcode tail is
-# pinned to a sample-entry stream-format (avc/hvc1) while splitmuxsink's
-# mpegtsmux requires byte-stream. The pipeline then never links ("no common
-# format"), no segment file is ever opened, and the uploader retries forever
-# with zero bytes at the ingest. Here the ingest counts PUTs and validates that
-# each body is MPEG-TS (0x47 sync every 188 bytes), so a link failure shows up
-# as zero segments rather than a silent pass.
+# This catches the weekend failure class: an hls output whose tail is pinned to
+# a sample-entry stream-format (avc/hvc1) while splitmuxsink's mpegtsmux
+# requires byte-stream. That bug lived in the transcode tail AND in every copy
+# shape, so `--mode copy` exercises the copy path the production default takes.
+# The pipeline then never links ("no common format"), no segment file is ever
+# opened, and the uploader retries forever with zero bytes at the ingest. Here
+# the ingest counts PUTs and validates that each body is MPEG-TS (0x47 sync
+# every 188 bytes), so a link failure shows up as zero segments rather than a
+# silent pass.
 #
 # hls is TLS-only (the URL validator requires https), so the capture server
 # serves a freshly generated self-signed cert for 127.0.0.1 and the receiver is
@@ -21,7 +23,15 @@
 # no CA path is set explicitly.
 #
 # Usage:
-#   test/harness/hls_output_e2e.sh [--bin <receiver>]
+#   test/harness/hls_output_e2e.sh [--bin <receiver>] [--fixture <ts>]
+#                                  [--mode transcode|copy] [--source-codec h264|h265]
+#                                  [--standby 0|1]
+#
+# `--mode copy` remuxes the declared ingest codec into the segmenter without a
+# re-encode (the production default); `--mode transcode` re-encodes to H.264.
+# `--source-codec` must match the fixture's video codec. `--standby 1` adds the
+# standby block the backplane always sends, which switches a copy output to the
+# ES-copy shape (appsrc-parsed AUs) -- the shape production actually runs.
 #
 # Exit status: 0 segments uploaded and valid, 1 assertion failed or nothing
 # uploaded, 77 prerequisites missing (feed tool / fixture / openssl / python3).
@@ -33,6 +43,9 @@ BUILD_DIR="${BUILD_DIR:-${REPO_ROOT}/build}"
 BIN="${BIN:-${BUILD_DIR}/open-broadcast-receiver}"
 FEED="${FEED:-${BUILD_DIR}/test/rist_feed}"
 FIXTURE="${FIXTURE:-${BUILD_DIR}/test/fixtures/e2e-guard.ts}"
+MODE="${MODE:-transcode}"
+SOURCE_CODEC="${SOURCE_CODEC:-av1}"
+STANDBY="${STANDBY:-0}"
 
 # The receiver's egress policy always refuses loopback (127.0.0.0/8 -> "loopback",
 # even with --egress-allow-private), and hls is TLS-only. So the capture server
@@ -54,7 +67,10 @@ while [[ $# -gt 0 ]]; do
     --bin) BIN="$2"; shift 2 ;;
     --feed) FEED="$2"; shift 2 ;;
     --fixture) FIXTURE="$2"; shift 2 ;;
-    -h|--help) sed -n '2,29p' "$0"; exit 0 ;;
+    --mode) MODE="$2"; shift 2 ;;
+    --source-codec) SOURCE_CODEC="$2"; shift 2 ;;
+    --standby) STANDBY="$2"; shift 2 ;;
+    -h|--help) sed -n '2,37p' "$0"; exit 0 ;;
     *) echo "unknown arg: $1" >&2; exit 2 ;;
   esac
 done
@@ -166,18 +182,34 @@ done
 [[ "${ready}" -eq 1 ]] || { tail -30 "${RECEIVER_LOG}" >&2; die "receiver control API did not come up"; }
 echo "receiver pid ${receiver_pid} control=127.0.0.1:${CTRL_PORT} rist=${RIST_PORT}"
 
-# ---- start body: a single hls output, h264 transcode ------------------------
+# ---- start body: a single hls output ---------------------------------------
+# transcode: re-encode the ingest to H.264. copy: remux the declared ingest
+# codec straight into the segmenter (the production default, and the shape
+# whose caps must be byte-stream for mpegtsmux to accept them).
+if [[ "${MODE}" == "copy" ]]; then
+  OUTPUT_BODY="{\"id\": \"hls-1\", \"type\": \"hls\",
+     \"url\": \"https://${SINK_HOST}:${PUT_PORT}/http_upload_hls?file=\"}"
+else
+  OUTPUT_BODY="{\"id\": \"hls-1\", \"type\": \"hls\",
+     \"url\": \"https://${SINK_HOST}:${PUT_PORT}/http_upload_hls?file=\",
+     \"transcode\": {\"codec\": \"h264\", \"bitrate_kbps\": 2000}}"
+fi
+# The backplane always starts with standby enabled, so production's copy output
+# is the ES-copy shape (appsrc-parsed AUs), not the plain copy shape. --standby
+# 1 exercises that. max_live_gap_s 0 keeps the slate out of the fixture run.
+if [[ "${STANDBY}" == "1" ]]; then
+  STANDBY_BODY='"standby": {"enabled": true, "max_live_gap_s": 0},'
+else
+  STANDBY_BODY=""
+fi
 START_BODY=$(cat <<EOF
 {
   "schema_version": 6,
   "session_id": "hls-e2e-$$",
   "ingest": {"bandwidth": 8000, "rist_listen": "rist://@127.0.0.1:${RIST_PORT}"},
-  "source": {"codec": "av1"},
-  "outputs": [
-    {"id": "hls-1", "type": "hls",
-     "url": "https://${SINK_HOST}:${PUT_PORT}/http_upload_hls?file=",
-     "transcode": {"codec": "h264", "bitrate_kbps": 2000}}
-  ]
+  "source": {"codec": "${SOURCE_CODEC}"},
+  ${STANDBY_BODY}
+  "outputs": [${OUTPUT_BODY}]
 }
 EOF
 )

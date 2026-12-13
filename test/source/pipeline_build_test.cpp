@@ -293,6 +293,7 @@ auto main() -> int
                         "name=d queue name=vq"),
            "hls ts copy demuxes the arriving TS");
     expect(has(ts_h264, "queue name=vq ! h264parse config-interval=-1 "
+                        "! video/x-h264,stream-format=byte-stream,alignment=au "
                         "! hsink.video"),
            "hls ts copy parses H.264 into the segmenter's video pad");
     expect(has(ts_h264, "queue name=aq ! aacparse name=aparse"),
@@ -314,6 +315,7 @@ auto main() -> int
         output_proto::hls, transcode_config {}, nullptr, src_h265, spool);
     std::printf("hls ts copy h265: %s\n", ts_h265.c_str());
     expect(has(ts_h265, "queue name=vq ! h265parse config-interval=-1 "
+                        "! video/x-h265,stream-format=byte-stream,alignment=au "
                         "! hsink.video"),
            "hls ts copy parses H.265 into the segmenter");
     expect(!has(ts_h265, "h264parse"), "hls h265 copy never uses h264parse");
@@ -332,6 +334,7 @@ auto main() -> int
     expect(!has(es_copy, "tsparse") && !has(es_copy, "tsdemux"),
            "hls es copy has no demuxer of its own");
     expect(has(es_copy, "caps=video/x-h264 ! h264parse config-interval=-1 "
+                        "! video/x-h264,stream-format=byte-stream,alignment=au "
                         "! hsink.video"),
            "hls es copy parses the AUs into the segmenter");
     expect(has(es_copy, "appsrc name=asrc")
