@@ -256,16 +256,27 @@ void hls_uploader::fail(std::string reason)
   }
 }
 
-// The two windows that end the attempt. Both are measured on accepted media,
-// not on attempts: an ingest that answers 5xx is reachable and is being retried
-// on the ladder, while an ingest that has accepted nothing for the connect
-// window (or accepted nothing for the stall window while publishing) is the
-// failure the worker rebuilds the output for.
-auto hls_uploader::check_watchdogs(std::chrono::steady_clock::time_point now)
-    -> bool
+// The two windows that end the attempt. Both run only while a complete segment
+// is waiting to upload: an idle spool (the segmenter has not finished the next
+// fragment, or the ingest is simply keeping up) is not a stall, and failing on
+// it tore a healthy pipeline down between segments. The windows are measured
+// from the last accepted segment, so an ingest that answers a burst of 5xx and
+// then recovers resets them on the next 2xx rather than being torn down: the
+// retry ladder spaces attempts at most backoff_cap apart, well inside
+// stall_window, so a reachable-but-busy ingest is retried, not rebuilt.
+auto hls_uploader::check_watchdogs(std::chrono::steady_clock::time_point now,
+                                   bool has_backlog) -> bool
 {
   if (m_watch_started == std::chrono::steady_clock::time_point {}) {
     return false;  // nothing has been produced yet: idle, not stalled
+  }
+  if (!has_backlog) {
+    // The uploader has drained everything the segmenter has written. Whatever
+    // it accepted last, there is nothing waiting now, so a quiet window is the
+    // output keeping up, not the ingest having stopped. Rebase the clock so a
+    // fresh backlog starts its own window rather than inheriting an idle gap.
+    m_last_ok = now;
+    return false;
   }
   if (!m_published.load(std::memory_order_relaxed)) {
     if (now - m_watch_started > m_time.connect_window) {
@@ -295,7 +306,7 @@ void hls_uploader::poll_once()
     m_watch_started = now;
     m_last_ok = now;
   }
-  if (check_watchdogs(now)) {
+  if (check_watchdogs(now, !ready.empty())) {
     return;
   }
   if (ready.empty() || now < m_next_attempt) {

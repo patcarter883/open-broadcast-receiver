@@ -49,12 +49,21 @@ public:
   // rather than sleeping through production windows.
   struct timing
   {
-    std::chrono::milliseconds poll {100};          // spool scan period
-    std::chrono::milliseconds put_timeout {5000};  // one segment, whole request
-    std::chrono::seconds connect_window {20};      // no 2xx before publishing
-    std::chrono::seconds stall_window {5};         // no 2xx while publishing
+    std::chrono::milliseconds poll {100};           // spool scan period
+    std::chrono::milliseconds put_timeout {5000};   // one segment, whole request
+    // The two windows bound how long a *waiting backlog* may go unaccepted.
+    // They are sized to comfortably outlast the retry ladder below: an ingest
+    // that answers a burst of 5xx is reachable and being retried, not wedged,
+    // so the ladder (which spaces attempts up to backoff_cap apart) must be
+    // able to finish and succeed before either window elapses. A 2 s segment
+    // with 15 000 kbps of media is one PUT; several can fail and recover
+    // inside these budgets without the whole transcode pipeline being rebuilt.
+    std::chrono::milliseconds connect_window {60'000};  // backlog unaccepted, never published
+    std::chrono::milliseconds stall_window {45'000};    // backlog unaccepted, already publishing
     std::chrono::milliseconds backoff_initial {1000};
-    std::chrono::milliseconds backoff_cap {30000};
+    // Capped low so the gap between retries stays far below stall_window and a
+    // recovered ingest is retried promptly rather than after a 30 s wait.
+    std::chrono::milliseconds backoff_cap {10000};
   };
 
   // `base_url` is the complete ingest URL (/start outputs[].url): scheme,
@@ -98,7 +107,7 @@ private:
                       std::string reason);
   void fail(std::string reason);
   [[nodiscard]] auto check_watchdogs(
-      std::chrono::steady_clock::time_point now) -> bool;
+      std::chrono::steady_clock::time_point now, bool has_backlog) -> bool;
 
   std::string m_base_url;
   std::string m_target;  // path + query of m_base_url, repeated by every PUT

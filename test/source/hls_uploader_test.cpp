@@ -269,6 +269,106 @@ auto main() -> int
            "no duplicate empty file= parameter is emitted");
   }
 
+  // An idle uploader that has drained the spool is not a stall, however long
+  // it stays quiet: failing on a quiet window between segments tore a healthy
+  // pipeline down. Publish one segment so the watchdog clocks are armed, leave
+  // the spool empty, then let the stall window elapse and confirm the uploader
+  // is still alive.
+  {
+    server.clear();
+    server.reject_next.store(0);
+    std::atomic<uint64_t> bytes5 {0};
+    std::atomic<uint64_t> frames5 {0};
+    const std::filesystem::path idle = spool / "idle";
+    std::filesystem::create_directories(idle, ec);
+    hls_uploader::timing time = fast_timing();
+    time.stall_window = std::chrono::milliseconds {40};
+    hls_uploader u(base_url,
+                   idle.string(),
+                   &bytes5,
+                   &frames5,
+                   []() -> void {},
+                   [](const std::string&) -> void {},
+                   time);
+    // Two files: only the lower is complete (the highest is still being
+    // written), so one PUT drains the backlog and the spool goes quiet.
+    write_segment(idle, "00000.ts", "idle-zero");
+    write_segment(idle, "00001.ts", "idle-one");
+    u.poll_once();
+    expect(frames5.load() == 1, "the idle case publishes the one complete segment");
+    std::this_thread::sleep_for(std::chrono::milliseconds {80});
+    u.poll_once();
+    expect(!u.failed(),
+           "an uploader that drained the spool is not failed by a quiet window");
+  }
+
+  // A backlog that is never accepted still fails the attempt: the watchdog is
+  // not disabled, only kept from firing on a transient burst. Publish once, then
+  // leave a rejected segment waiting past the stall window.
+  {
+    server.clear();
+    std::atomic<uint64_t> bytes6 {0};
+    std::atomic<uint64_t> frames6 {0};
+    const std::filesystem::path stuck = spool / "stuck";
+    std::filesystem::create_directories(stuck, ec);
+    hls_uploader::timing time = fast_timing();
+    time.stall_window = std::chrono::milliseconds {40};
+    hls_uploader u(base_url,
+                   stuck.string(),
+                   &bytes6,
+                   &frames6,
+                   []() -> void {},
+                   [](const std::string&) -> void {},
+                   time);
+    write_segment(stuck, "00000.ts", "stuck-zero");
+    write_segment(stuck, "00001.ts", "stuck-one");
+    u.poll_once();  // accepts 00000, publishes
+    expect(!u.failed(), "the first segment is accepted before the ingest wedges");
+    server.reject_next.store(1000);
+    write_segment(stuck, "00002.ts", "stuck-two");  // 00001 now complete too
+    std::this_thread::sleep_for(std::chrono::milliseconds {80});
+    u.poll_once();
+    expect(u.failed(),
+           "a waiting backlog unaccepted past the stall window fails the attempt");
+  }
+
+  // A burst of consecutive 5xx that then clears must be retried to success
+  // rather than tearing the attempt down: the retry ladder spans more than a
+  // couple of failures, and the stall window is sized to outlast it.
+  {
+    server.clear();
+    std::atomic<uint64_t> bytes7 {0};
+    std::atomic<uint64_t> frames7 {0};
+    const std::filesystem::path burst = spool / "burst";
+    std::filesystem::create_directories(burst, ec);
+    hls_uploader::timing time = fast_timing();
+    time.stall_window = std::chrono::seconds {1};
+    time.backoff_initial = std::chrono::milliseconds {5};
+    time.backoff_cap = std::chrono::milliseconds {10};
+    hls_uploader u(base_url,
+                   burst.string(),
+                   &bytes7,
+                   &frames7,
+                   []() -> void {},
+                   [](const std::string&) -> void {},
+                   time);
+    server.reject_next.store(5);
+    write_segment(burst, "00000.ts", "burst-zero");
+    write_segment(burst, "00001.ts", "burst-one");
+    for (int i = 0; i < 40 && !u.failed() && frames7.load() == 0; ++i) {
+      u.poll_once();
+      std::this_thread::sleep_for(std::chrono::milliseconds {12});
+    }
+    expect(!u.failed(), "a burst of 5xx does not end the attempt");
+    expect(frames7.load() == 1, "the burst is retried until the ingest accepts");
+  }
+
+  // Invariant: the retry ladder must fit inside the stall window, or a burst of
+  // rejections that the ladder is still working through reads as a wedge and
+  // tears down the whole pipeline (the stalled/running swing).
+  expect(hls_uploader::timing {}.backoff_cap < hls_uploader::timing {}.stall_window,
+         "the default backoff cap stays inside the default stall window");
+
   // The clean shutdown path: a started uploader stops without publishing
   // anything it was not given.
   {

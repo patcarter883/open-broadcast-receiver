@@ -46,10 +46,14 @@ FIXTURE="${FIXTURE:-${BUILD_DIR}/test/fixtures/e2e-guard.ts}"
 MODE="${MODE:-transcode}"
 SOURCE_CODEC="${SOURCE_CODEC:-av1}"
 TRANSCODE_CODEC="${TRANSCODE_CODEC:-h264}"
+TRANSCODE_GOP="${TRANSCODE_GOP:-0}"
+TRANSCODE_KBPS="${TRANSCODE_KBPS:-2000}"
 GEO_WIDTH="${GEO_WIDTH:-0}"
 GEO_HEIGHT="${GEO_HEIGHT:-0}"
 GEO_FPS="${GEO_FPS:-0}"
 STANDBY="${STANDBY:-0}"
+FEED_RATE="${FEED_RATE:-4}"
+OUTPUTS="${OUTPUTS:-1}"
 
 # The receiver's egress policy always refuses loopback (127.0.0.0/8 -> "loopback",
 # even with --egress-allow-private), and hls is TLS-only. So the capture server
@@ -75,6 +79,10 @@ while [[ $# -gt 0 ]]; do
     --source-codec) SOURCE_CODEC="$2"; shift 2 ;;
     --standby) STANDBY="$2"; shift 2 ;;
     --transcode-codec) TRANSCODE_CODEC="$2"; shift 2 ;;
+    --transcode-gop) TRANSCODE_GOP="$2"; shift 2 ;;
+    --transcode-kbps) TRANSCODE_KBPS="$2"; shift 2 ;;
+    --feed-rate) FEED_RATE="$2"; shift 2 ;;
+    --outputs) OUTPUTS="$2"; shift 2 ;;
     --width) GEO_WIDTH="$2"; shift 2 ;;
     --height) GEO_HEIGHT="$2"; shift 2 ;;
     --fps) GEO_FPS="$2"; shift 2 ;;
@@ -200,7 +208,7 @@ if [[ "${MODE}" == "copy" ]]; then
 else
   OUTPUT_BODY="{\"id\": \"hls-1\", \"type\": \"hls\",
      \"url\": \"https://${SINK_HOST}:${PUT_PORT}/http_upload_hls?file=\",
-     \"transcode\": {\"codec\": \"${TRANSCODE_CODEC}\", \"bitrate_kbps\": 2000}}"
+     \"transcode\": {\"codec\": \"${TRANSCODE_CODEC}\", \"bitrate_kbps\": ${TRANSCODE_KBPS}$([[ "${TRANSCODE_GOP}" != "0" ]] && printf ', \"gop\": %s' "${TRANSCODE_GOP}")}}"
 fi
 # The backplane always starts with standby enabled, so production's copy output
 # is the ES-copy shape (appsrc-parsed AUs), not the plain copy shape. --standby
@@ -219,6 +227,15 @@ if [[ "${GEO_WIDTH}" != "0" && "${GEO_HEIGHT}" != "0" ]]; then
   SOURCE_BODY="${SOURCE_BODY}, \"width\": ${GEO_WIDTH}, \"height\": ${GEO_HEIGHT}"
   [[ "${GEO_FPS}" != "0" ]] && SOURCE_BODY="${SOURCE_BODY}, \"fps\": ${GEO_FPS}"
 fi
+# One /start may declare several HLS destinations; each is its own encoder on
+# the shared GPU, which is the production shape ("HLS destinations" plural).
+OUTPUTS_JSON="${OUTPUT_BODY}"
+if [[ "${OUTPUTS}" -gt 1 ]]; then
+  OUTPUTS_JSON="${OUTPUT_BODY}"
+  for i in $(seq 2 "${OUTPUTS}"); do
+    OUTPUTS_JSON="${OUTPUTS_JSON}, ${OUTPUT_BODY//hls-1/hls-${i}}"
+  done
+fi
 START_BODY=$(cat <<EOF
 {
   "schema_version": 6,
@@ -226,7 +243,7 @@ START_BODY=$(cat <<EOF
   "ingest": {"bandwidth": 8000, "rist_listen": "rist://@127.0.0.1:${RIST_PORT}"},
   "source": {${SOURCE_BODY}},
   ${STANDBY_BODY}
-  "outputs": [${OUTPUT_BODY}]
+  "outputs": [${OUTPUTS_JSON}]
 }
 EOF
 )
@@ -243,9 +260,9 @@ fi
 
 # ---- feed: loop the fixture at ~4x until segments arrive or we time out ----
 echo
-echo "=== feeding ${FIXTURE} over RIST at ~4x ==="
+echo "=== feeding ${FIXTURE} over RIST at ~${FEED_RATE}x ==="
 fixture_bytes=$(stat -c%s "${FIXTURE}")
-rate=$(( fixture_bytes * 4 ))
+rate=$(( fixture_bytes * FEED_RATE ))
 feed_deadline=$(( SECONDS + 45 ))
 (
   while (( SECONDS < feed_deadline )); do
