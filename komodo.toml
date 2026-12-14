@@ -25,6 +25,11 @@ image_name = "open-broadcast-receiver"
 # On a GStreamer security advisory: push to rebuild + roll new sessions via
 # the allocate image_tag (H4 patch cadence). Webhook-built, deployed per-session.
 webhook_enabled = true
+# Stamp the checked-out commit into the image (org.opencontainers.image.revision)
+# so a published tag is attributable with one `docker inspect`, not a binary
+# hash. Komodo runs this command through a shell in the repo checkout, so the
+# substitution resolves to the exact HEAD it builds.
+extra_args = ["--build-arg GIT_REVISION=$(git rev-parse HEAD)"]
 [[build.config.image_registry]]
 domain = "ghcr.io"
 account = "patcarter883"

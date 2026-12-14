@@ -41,8 +41,14 @@ RUN set -eux; tool="$(find /src -type f -name ristsrppasswd | head -1)"; \
     test -n "$tool"; install -m 0755 "$tool" /usr/local/bin/ristsrppasswd
 
 FROM ${BASE_IMAGE} AS runtime
+# Record the exact source revision in the image, so "which commit is this
+# published tag?" is one `docker inspect` instead of a binary-hash hunt. The
+# value arrives as a build arg because .dockerignore excludes .git; Komodo
+# computes it with `git rev-parse HEAD` in the checkout (komodo.toml extra_args).
+ARG GIT_REVISION=unknown
 # inherits the repository's visibility.
 LABEL org.opencontainers.image.source=https://github.com/patcarter883/open-broadcast-receiver
+LABEL org.opencontainers.image.revision=${GIT_REVISION}
 
 # libva2 + mesa-va-drivers are REQUIRED, not optional: the transcode tier prefers
 # vah264enc/vah265enc/vaav1dec (see transcode_encoder_alternatives), and without
